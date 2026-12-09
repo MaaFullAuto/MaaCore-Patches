@@ -1,0 +1,7 @@
+* text=auto
+patches/*.patch text eol=lf
+upstream-tag.txt text eol=lf
+maaframework-tag.txt text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
