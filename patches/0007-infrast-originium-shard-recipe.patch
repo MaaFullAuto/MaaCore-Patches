@@ -1,0 +1,662 @@
+From 78fa88a1fbddb90faf1a40a67f2e21edc4f1435b Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Fri, 4 Dec 2026 03:23:16 +0800
+Subject: [PATCH] =?UTF-8?q?infrast:=20=E6=94=AF=E6=8C=81=E6=8C=87=E5=AE=9A?=
+ =?UTF-8?q?=E6=BA=90=E7=9F=B3=E7=A2=8E=E7=89=87=E5=88=B6=E9=80=A0=E9=85=8D?=
+ =?UTF-8?q?=E6=96=B9=EF=BC=88=E5=9B=BA=E6=BA=90=E5=B2=A9/=E8=A3=85?=
+ =?UTF-8?q?=E7=BD=AE=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ src/MaaCore/Common/AsstInfrastDef.h           |  40 ++
+ .../Task/Infrast/InfrastProductionTask.cpp    | 418 +++++++++++++++++-
+ .../Task/Infrast/InfrastProductionTask.h      |  21 +
+ .../ReplenishOriginiumShardTaskPlugin.cpp     |  16 +
+ .../ReplenishOriginiumShardTaskPlugin.h       |   9 +
+ src/MaaCore/Task/Interface/InfrastTask.cpp    |  21 +-
+ 6 files changed, 520 insertions(+), 5 deletions(-)
+
+diff --git a/src/MaaCore/Common/AsstInfrastDef.h b/src/MaaCore/Common/AsstInfrastDef.h
+index ac89f51..43fc197 100644
+--- a/src/MaaCore/Common/AsstInfrastDef.h
++++ b/src/MaaCore/Common/AsstInfrastDef.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -403,4 +404,43 @@ struct CustomDronesConfig
+     int index = 0;
+     Order order = Order::Pre;
+ };
++
++enum class OriginiumShardRecipe
++{
++    Default,
++    Orirock,
++    Device,
++};
++
++inline std::optional<OriginiumShardRecipe> parse_originium_shard_recipe(std::string_view raw)
++{
++    if (raw.empty()) {
++        return OriginiumShardRecipe::Default;
++    }
++
++    std::string lower(raw);
++    for (char& ch : lower) {
++        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++    }
++    if (lower == "orirock") {
++        return OriginiumShardRecipe::Orirock;
++    }
++    if (lower == "device") {
++        return OriginiumShardRecipe::Device;
++    }
++    return std::nullopt;
++}
++
++inline constexpr std::string_view originium_shard_recipe_name(OriginiumShardRecipe recipe) noexcept
++{
++    switch (recipe) {
++    case OriginiumShardRecipe::Orirock:
++        return "Orirock";
++    case OriginiumShardRecipe::Device:
++        return "Device";
++    case OriginiumShardRecipe::Default:
++    default:
++        return "";
++    }
++}
+ } // namespace asst::infrast
+diff --git a/src/MaaCore/Task/Infrast/InfrastProductionTask.cpp b/src/MaaCore/Task/Infrast/InfrastProductionTask.cpp
+index d422a66..b22b747 100644
+--- a/src/MaaCore/Task/Infrast/InfrastProductionTask.cpp
++++ b/src/MaaCore/Task/Infrast/InfrastProductionTask.cpp
+@@ -80,6 +80,411 @@ void asst::InfrastProductionTask::set_product(std::string product_name) noexcept
+     }
+ }
+ 
++bool asst::InfrastProductionTask::is_switching_away_from_originium_shard() const
++{
++    if (!m_is_custom) {
++        return false;
++    }
++    const auto target = current_room_config().product;
++    return target == infrast::CustomRoomConfig::Product::BattleRecord ||
++           target == infrast::CustomRoomConfig::Product::PureGold;
++}
++
++asst::InfrastProductionTask::OriginiumShardRecipeResult
++    asst::InfrastProductionTask::run_originium_shard_recipe_selection(
++        infrast::OriginiumShardRecipe recipe,
++        bool allow_already_max)
++{
++    if (need_exit()) {
++        return { .success = false, .failed_stage = "interrupted" };
++    }
++
++    const Rect target_roi = recipe == infrast::OriginiumShardRecipe::Orirock
++                                ? Rect { 250, 90, 165, 165 }
++                                : Rect { 748, 90, 165, 165 };
++
++    auto match_task = [](const cv::Mat& image,
++                         const std::string& task_name,
++                         const std::optional<Rect>& roi_override = std::nullopt) -> Matcher::ResultOpt {
++        if (image.empty()) {
++            return std::nullopt;
++        }
++        auto task_ptr = Task.get<MatchTaskInfo>(task_name);
++        if (!task_ptr) {
++            LogWarn << "OriginiumShardRecipe: missing task info:" << task_name;
++            return std::nullopt;
++        }
++        Matcher matcher(image);
++        matcher.set_task_info(task_ptr);
++        if (roi_override) {
++            matcher.set_roi(*roi_override);
++        }
++        return matcher.analyze();
++    };
++
++    auto match_confirm_button = [&](const cv::Mat& image) -> Matcher::ResultOpt {
++        if (auto res = match_task(image, "ReplenishToMaxConfirm")) {
++            return res;
++        }
++        return match_task(image, "ConfirmProductChange");
++    };
++
++    auto match_final_confirm_button = [&](const cv::Mat& image) -> Matcher::ResultOpt {
++        if (auto res = match_task(image, "SSSSettlementConfirm")) {
++            return res;
++        }
++        return match_task(image, "ProductFinalConfirm");
++    };
++
++    constexpr unsigned StepDelayMs = 500;
++
++    // Step 1: 打开制造产物列表并切到源石碎片页签，停在页签页面
++    ProcessTask open_tab(*this, { "ChangeProductToOriginiumShard" });
++    if (!open_tab.override_next("ChooseOriginiumShardTab", {})) {
++        return { .success = false, .failed_stage = "open_shard_tab" };
++    }
++    if (!open_tab.run()) {
++        return { .success = false, .failed_stage = "open_shard_tab" };
++    }
++    if (need_exit() || !sleep(StepDelayMs)) {
++        return { .success = false, .failed_stage = "interrupted" };
++    }
++
++    // Step 2: 在目标 ROI（固源岩 / 装置）内匹配并点击源石碎片配方，直至回到含 ClickProductMax 的界面
++    constexpr int SelectRecipeMaxAttempts = 5;
++    std::optional<Matcher::Result> max_button_match;
++    for (int attempt = 0; attempt < SelectRecipeMaxAttempts; ++attempt) {
++        if (need_exit()) {
++            return { .success = false, .failed_stage = "interrupted" };
++        }
++
++        const cv::Mat image = ctrler()->get_image();
++        if (auto max_res = match_task(image, "ClickProductMax")) {
++            max_button_match = max_res;
++            break;
++        }
++
++        if (auto recipe_res = match_task(image, "ChooseOriginiumShard", target_roi)) {
++            ctrler()->click(recipe_res->rect);
++        }
++        else if (auto tab_res = match_task(image, "ChooseOriginiumShardTab")) {
++            ctrler()->click(tab_res->rect);
++        }
++
++        if (!sleep(StepDelayMs)) {
++            return { .success = false, .failed_stage = "interrupted" };
++        }
++    }
++
++    if (!max_button_match) {
++        constexpr int WaitMaxButtonPolls = 3;
++        for (int poll = 0; poll < WaitMaxButtonPolls; ++poll) {
++            if (need_exit()) {
++                return { .success = false, .failed_stage = "interrupted" };
++            }
++            if (auto max_res = match_task(ctrler()->get_image(), "ClickProductMax")) {
++                max_button_match = max_res;
++                break;
++            }
++            if (poll + 1 < WaitMaxButtonPolls && !sleep(StepDelayMs)) {
++                return { .success = false, .failed_stage = "interrupted" };
++            }
++        }
++    }
++
++    if (!max_button_match) {
++        if (match_task(ctrler()->get_image(), "ChooseOriginiumShardTab")) {
++            click_return_button();
++        }
++        return { .success = false, .failed_stage = "select_recipe" };
++    }
++
++    // Step 3: 点击“最多”按钮
++    ctrler()->click(max_button_match->rect);
++    if (!sleep(StepDelayMs)) {
++        return { .success = false, .failed_stage = "interrupted" };
++    }
++
++    // Step 4: 有界轮询（约 3.5~4s）等待“执行更改？”确认按钮出现
++    constexpr int ConfirmPollMaxAttempts = 7;
++    std::optional<Matcher::Result> confirm_match;
++    bool retried_click_max = false;
++    for (int poll = 0; poll < ConfirmPollMaxAttempts; ++poll) {
++        if (need_exit()) {
++            return { .success = false, .failed_stage = "interrupted" };
++        }
++
++        const cv::Mat image = ctrler()->get_image();
++        if (auto res = match_confirm_button(image)) {
++            confirm_match = res;
++            break;
++        }
++
++        if (!retried_click_max && poll == 2) {
++            if (auto max_res = match_task(image, "ClickProductMax")) {
++                ctrler()->click(max_res->rect);
++                retried_click_max = true;
++            }
++        }
++
++        if (poll + 1 < ConfirmPollMaxAttempts && !sleep(StepDelayMs)) {
++            return { .success = false, .failed_stage = "interrupted" };
++        }
++    }
++
++    if (!confirm_match) {
++        // 已是目标配方且份数已达上限（99 或库存可制造上限）时，不会弹出“执行更改？”
++        const cv::Mat image = ctrler()->get_image();
++        const bool on_details = static_cast<bool>(match_task(image, "ClickProductMax")) ||
++                                static_cast<bool>(match_task(image, "ChooseProductList"));
++        const bool on_shard_tab = !on_details && static_cast<bool>(match_task(image, "ChooseOriginiumShardTab"));
++        if (on_shard_tab) {
++            click_return_button();
++        }
++        if (allow_already_max && (on_details || on_shard_tab)) {
++            return { .success = true, .already_max = true };
++        }
++        if (!allow_already_max && on_details && match_task(image, "VerifyProductChangedToOriginiumShard")) {
++            return { .success = true, .already_max = true };
++        }
++        return { .success = false, .failed_stage = "confirm_product_change" };
++    }
++
++    // 点击“执行更改？”，并轮询（约 4s）等待二次确认弹窗（切换配方）或回到产物详情页（同配方补满）
++    ctrler()->click(confirm_match->rect);
++    if (!sleep(StepDelayMs)) {
++        return { .success = false, .failed_stage = "interrupted" };
++    }
++
++    constexpr int PostConfirmPollAttempts = 8;
++    bool final_confirm_clicked = false;
++    bool confirmed_back_on_details = false;
++    int clean_details_hits = 0;
++
++    for (int poll = 0; poll < PostConfirmPollAttempts; ++poll) {
++        if (need_exit()) {
++            return { .success = false, .failed_stage = "interrupted" };
++        }
++
++        const cv::Mat image = ctrler()->get_image();
++        if (auto final_res = match_final_confirm_button(image)) {
++            ctrler()->click(final_res->rect);
++            final_confirm_clicked = true;
++            break;
++        }
++
++        const auto confirm_still = match_confirm_button(image);
++        if (confirm_still) {
++            clean_details_hits = 0;
++            if (poll == 3) {
++                ctrler()->click(confirm_still->rect);
++            }
++        }
++        else if (match_task(image, "ChooseProductList")) {
++            ++clean_details_hits;
++            if (clean_details_hits >= 2) {
++                confirmed_back_on_details = true;
++                break;
++            }
++        }
++        else {
++            clean_details_hits = 0;
++        }
++
++        if (poll + 1 < PostConfirmPollAttempts && !sleep(StepDelayMs)) {
++            return { .success = false, .failed_stage = "interrupted" };
++        }
++    }
++
++    if (final_confirm_clicked) {
++        constexpr int FinalWaitAttempts = 6;
++        int final_reclicks = 0;
++        for (int poll = 0; poll < FinalWaitAttempts; ++poll) {
++            if (!sleep(StepDelayMs)) {
++                return { .success = false, .failed_stage = "interrupted" };
++            }
++            const cv::Mat image = ctrler()->get_image();
++            if (auto final_res = match_final_confirm_button(image)) {
++                if (final_reclicks < 2) {
++                    ctrler()->click(final_res->rect);
++                    ++final_reclicks;
++                }
++                continue;
++            }
++            if (!match_confirm_button(image) && match_task(image, "ChooseProductList")) {
++                confirmed_back_on_details = true;
++                break;
++            }
++        }
++
++        if (!confirmed_back_on_details) {
++            if (need_exit()) {
++                return { .success = false, .failed_stage = "interrupted" };
++            }
++            const cv::Mat image = ctrler()->get_image();
++            if (!match_final_confirm_button(image) && !match_confirm_button(image)) {
++                confirmed_back_on_details = true;
++            }
++        }
++
++        if (!confirmed_back_on_details) {
++            return { .success = false, .failed_stage = "final_confirm" };
++        }
++        return { .success = true, .already_max = false };
++    }
++
++    if (!confirmed_back_on_details) {
++        return { .success = false, .failed_stage = "post_confirm" };
++    }
++
++    return { .success = true, .already_max = false };
++}
++
++bool asst::InfrastProductionTask::change_product_to_originium_shard_recipe(infrast::OriginiumShardRecipe recipe)
++{
++    if (m_inspect_only || recipe == infrast::OriginiumShardRecipe::Default) {
++        return true;
++    }
++
++    auto has_confirm_product_change_button = [&]() {
++        auto task_ptr = Task.get<MatchTaskInfo>("ConfirmProductChange");
++        if (!task_ptr) {
++            return false;
++        }
++        Matcher confirm_analyzer(ctrler()->get_image());
++        confirm_analyzer.set_task_info(task_ptr);
++        return static_cast<bool>(confirm_analyzer.analyze());
++    };
++
++    constexpr int ProductChangeMaxTimes = 3;
++    std::string last_failed_stage = "unknown";
++    const std::string recipe_name(infrast::originium_shard_recipe_name(recipe));
++
++    for (int retry = 0; retry < ProductChangeMaxTimes; ++retry) {
++        if (need_exit()) {
++            return false;
++        }
++
++        if (retry != 0) {
++            const cv::Mat image = ctrler()->get_image();
++            auto verify_task = Task.get<MatchTaskInfo>("VerifyProductChangedToOriginiumShard");
++            auto confirm_task = Task.get<MatchTaskInfo>("ConfirmProductChange");
++            auto final_task = Task.get<MatchTaskInfo>("SSSSettlementConfirm");
++            if (verify_task && confirm_task) {
++                Matcher verify_analyzer(image);
++                verify_analyzer.set_task_info(verify_task);
++                if (verify_analyzer.analyze()) {
++                    Matcher confirm_analyzer(image);
++                    confirm_analyzer.set_task_info(confirm_task);
++                    bool has_final_popup = false;
++                    if (final_task) {
++                        Matcher final_analyzer(image);
++                        final_analyzer.set_task_info(final_task);
++                        has_final_popup = static_cast<bool>(final_analyzer.analyze());
++                    }
++                    if (!confirm_analyzer.analyze() && !has_final_popup) {
++                        json::value selected_info = basic_info_with_what("OriginiumShardRecipeSelected");
++                        selected_info["details"]["recipe"] = recipe_name;
++                        selected_info["details"]["already_max"] = false;
++                        callback(AsstMsg::SubTaskExtraInfo, selected_info);
++                        return true;
++                    }
++                }
++            }
++        }
++
++        const OriginiumShardRecipeResult res = run_originium_shard_recipe_selection(recipe, false);
++        if (need_exit()) {
++            return false;
++        }
++
++        if (!res.success) {
++            last_failed_stage = res.failed_stage.empty() ? "unknown" : res.failed_stage;
++            LogWarn << "change product to OriginiumShard recipe failed" << recipe_name << last_failed_stage << retry;
++            continue;
++        }
++
++        if (!ProcessTask(*this, { "VerifyProductChangedToOriginiumShard" }).run()) {
++            if (need_exit()) {
++                return false;
++            }
++            last_failed_stage = "verify_product_changed";
++            LogWarn << "product verification failed for OriginiumShard recipe" << recipe_name << retry;
++            continue;
++        }
++        if (need_exit() || !sleep(500)) {
++            return false;
++        }
++        if (has_confirm_product_change_button()) {
++            last_failed_stage = "confirm_product_change";
++            LogWarn << "failed to confirm product change for OriginiumShard recipe" << recipe_name << retry;
++            continue;
++        }
++
++        json::value selected_info = basic_info_with_what("OriginiumShardRecipeSelected");
++        selected_info["details"]["recipe"] = recipe_name;
++        selected_info["details"]["already_max"] = res.already_max;
++        callback(AsstMsg::SubTaskExtraInfo, selected_info);
++        return true;
++    }
++
++    if (!need_exit()) {
++        m_plan_may_be_unexecuted = true;
++        LogWarn << "failed to change product to OriginiumShard recipe" << recipe_name << last_failed_stage;
++        json::value recipe_fail_info = basic_info_with_what("OriginiumShardRecipeFailed");
++        recipe_fail_info["details"]["recipe"] = recipe_name;
++        recipe_fail_info["details"]["stage"] = last_failed_stage;
++        callback(AsstMsg::SubTaskExtraInfo, recipe_fail_info);
++
++        json::value fail_info = basic_info_with_what("ProductChangeFail");
++        callback(AsstMsg::SubTaskExtraInfo, fail_info);
++    }
++    return false;
++}
++
++bool asst::InfrastProductionTask::ensure_originium_shard_recipe(infrast::OriginiumShardRecipe recipe)
++{
++    if (m_inspect_only || recipe == infrast::OriginiumShardRecipe::Default) {
++        return true;
++    }
++
++    constexpr int MaxAttempts = 2;
++    std::string last_failed_stage = "unknown";
++    const std::string recipe_name(infrast::originium_shard_recipe_name(recipe));
++
++    for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
++        if (need_exit()) {
++            return false;
++        }
++
++        const OriginiumShardRecipeResult res = run_originium_shard_recipe_selection(recipe, true);
++        if (need_exit()) {
++            return false;
++        }
++
++        if (res.success) {
++            json::value selected_info = basic_info_with_what("OriginiumShardRecipeSelected");
++            selected_info["details"]["recipe"] = recipe_name;
++            selected_info["details"]["already_max"] = res.already_max;
++            callback(AsstMsg::SubTaskExtraInfo, selected_info);
++            return true;
++        }
++
++        last_failed_stage = res.failed_stage.empty() ? "unknown" : res.failed_stage;
++        LogWarn << "ensure OriginiumShard recipe failed" << recipe_name << last_failed_stage << attempt;
++    }
++
++    if (!need_exit()) {
++        m_plan_may_be_unexecuted = true;
++        LogWarn << "failed to ensure OriginiumShard recipe" << recipe_name << last_failed_stage;
++        json::value recipe_fail_info = basic_info_with_what("OriginiumShardRecipeFailed");
++        recipe_fail_info["details"]["recipe"] = recipe_name;
++        recipe_fail_info["details"]["stage"] = last_failed_stage;
++        callback(AsstMsg::SubTaskExtraInfo, recipe_fail_info);
++    }
++    return false;
++}
++
+ bool asst::InfrastProductionTask::change_product()
+ {
+     auto has_confirm_product_change_button = [&]() {
+@@ -186,10 +591,15 @@ bool asst::InfrastProductionTask::change_product()
+         break;
+     }
+     case infrast::CustomRoomConfig::Product::OriginiumShard: {
+-        if (!run_change_task(
+-                "ChangeProductToOriginiumShard",
+-                "VerifyProductChangedToOriginiumShard",
+-                "OriginiumShard")) {
++        if (m_originium_shard_recipe != infrast::OriginiumShardRecipe::Default) {
++            if (!change_product_to_originium_shard_recipe(m_originium_shard_recipe)) {
++                return false;
++            }
++        }
++        else if (!run_change_task(
++                     "ChangeProductToOriginiumShard",
++                     "VerifyProductChangedToOriginiumShard",
++                     "OriginiumShard")) {
+             return false;
+         }
+         m_product = "OriginStone";
+diff --git a/src/MaaCore/Task/Infrast/InfrastProductionTask.h b/src/MaaCore/Task/Infrast/InfrastProductionTask.h
+index 3a91687..d6e7cc4 100644
+--- a/src/MaaCore/Task/Infrast/InfrastProductionTask.h
++++ b/src/MaaCore/Task/Infrast/InfrastProductionTask.h
+@@ -33,6 +33,16 @@ public:
+ 
+     void set_worldly_plight_enabled(bool enabled) noexcept { m_worldly_plight_enabled = enabled; }
+ 
++    void set_originium_shard_recipe(infrast::OriginiumShardRecipe recipe) noexcept
++    {
++        m_originium_shard_recipe = recipe;
++    }
++
++    infrast::OriginiumShardRecipe get_originium_shard_recipe() const noexcept { return m_originium_shard_recipe; }
++
++    bool is_switching_away_from_originium_shard() const;
++    bool ensure_originium_shard_recipe(infrast::OriginiumShardRecipe recipe);
++
+ protected:
+     bool shift_facility_list();
+     bool facility_list_detect();
+@@ -69,10 +79,21 @@ protected:
+     bool m_inspect_only = false;
+ 
+ protected:
++    struct OriginiumShardRecipeResult
++    {
++        bool success = false;
++        bool already_max = false;
++        std::string failed_stage;
++    };
++
++    OriginiumShardRecipeResult
++        run_originium_shard_recipe_selection(infrast::OriginiumShardRecipe recipe, bool allow_already_max);
++    bool change_product_to_originium_shard_recipe(infrast::OriginiumShardRecipe recipe);
+     bool change_product();
+     bool m_is_product_incorrect = false;
+     // 换产物重试耗尽仍失败时置位：产物计划可能已改但未确认执行，与补货一样会在
+     // 切页签时留下 ｢尚未执行新的制造计划｣ 弹窗，探测条件据此扩展
+     bool m_plan_may_be_unexecuted = false;
++    infrast::OriginiumShardRecipe m_originium_shard_recipe = infrast::OriginiumShardRecipe::Default;
+ };
+ }
+diff --git a/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.cpp b/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.cpp
+index 801925b..87c093d 100644
+--- a/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.cpp
++++ b/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.cpp
+@@ -1,6 +1,8 @@
+ #include "ReplenishOriginiumShardTaskPlugin.h"
+ 
++#include "InfrastProductionTask.h"
+ #include "Task/ProcessTask.h"
++#include "Utils/Logger.hpp"
+ 
+ bool asst::ReplenishOriginiumShardTaskPlugin::verify(AsstMsg msg, const json::value& details) const
+ {
+@@ -19,6 +21,20 @@ bool asst::ReplenishOriginiumShardTaskPlugin::verify(AsstMsg msg, const json::va
+ 
+ bool asst::ReplenishOriginiumShardTaskPlugin::_run()
+ {
++    if (m_originium_shard_recipe != infrast::OriginiumShardRecipe::Default) {
++        auto* prod_task = dynamic_cast<InfrastProductionTask*>(m_task_ptr);
++        if (!prod_task) {
++            LogWarn << __FUNCTION__ << "| host task is not InfrastProductionTask";
++            return false;
++        }
++        if (prod_task->is_switching_away_from_originium_shard()) {
++            LogInfo << __FUNCTION__ << "| room will switch away from OriginiumShard, skip recipe selection";
++            return true;
++        }
++        m_ran = true;
++        return prod_task->ensure_originium_shard_recipe(m_originium_shard_recipe);
++    }
++
+     m_ran = true;
+     ProcessTask task(*this, { "ReplenishToMax" });
+     return task.run();
+diff --git a/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.h b/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.h
+index 8ed1ef5..31d225c 100644
+--- a/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.h
++++ b/src/MaaCore/Task/Infrast/ReplenishOriginiumShardTaskPlugin.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "Common/AsstInfrastDef.h"
+ #include "Task/AbstractTaskPlugin.h"
+ 
+ namespace asst
+@@ -12,6 +13,13 @@ public:
+ 
+     virtual bool verify(AsstMsg msg, const json::value& details) const override;
+ 
++    void set_originium_shard_recipe(infrast::OriginiumShardRecipe recipe) noexcept
++    {
++        m_originium_shard_recipe = recipe;
++    }
++
++    infrast::OriginiumShardRecipe get_originium_shard_recipe() const noexcept { return m_originium_shard_recipe; }
++
+     /// 本轮任务运行内补货流程是否执行过：补货可能留下未执行的制造计划
+     /// （确认按钮未弹或未被点中时），宿主任务据此决定切页签时是否探测
+     /// ｢尚未执行新的制造计划｣ 弹窗，其余场景无该弹窗，不必白跑 OCR
+@@ -21,5 +29,6 @@ private:
+     virtual bool _run() override;
+ 
+     bool m_ran = false;
++    infrast::OriginiumShardRecipe m_originium_shard_recipe = infrast::OriginiumShardRecipe::Default;
+ };
+ }
+diff --git a/src/MaaCore/Task/Interface/InfrastTask.cpp b/src/MaaCore/Task/Interface/InfrastTask.cpp
+index 3f4fd2c..9c7425a 100644
+--- a/src/MaaCore/Task/Interface/InfrastTask.cpp
++++ b/src/MaaCore/Task/Interface/InfrastTask.cpp
+@@ -84,6 +84,21 @@ bool asst::InfrastTask::set_params(const json::value& params)
+ {
+     LogTraceFunction;
+ 
++    infrast::OriginiumShardRecipe shard_recipe = infrast::OriginiumShardRecipe::Default;
++    if (params.contains("originium_shard_recipe")) {
++        const auto recipe_opt = params.find<std::string>("originium_shard_recipe");
++        if (!recipe_opt) {
++            Log.error(__FUNCTION__, "| originium_shard_recipe must be a string");
++            return false;
++        }
++        const auto parsed = infrast::parse_originium_shard_recipe(*recipe_opt);
++        if (!parsed) {
++            Log.error(__FUNCTION__, "| unknown originium_shard_recipe:", *recipe_opt);
++            return false;
++        }
++        shard_recipe = *parsed;
++    }
++
+     auto mode = static_cast<Mode>(params.get("mode", 0));
+     // 仅常规模式支持菲亚梅塔配对；关闭时不把前置宿舍步骤纳入子任务序列。
+     const bool fiammetta_recovery_enabled = mode == Mode::Default && params.get("fiammetta_recovery_enabled", false);
+@@ -268,7 +283,11 @@ bool asst::InfrastTask::set_params(const json::value& params)
+     m_reception_task_ptr->set_send_clue(reception_send_clue);
+ 
+     bool replenish = params.get("replenish", false);
+-    m_replenish_task_ptr->set_enable(replenish);
++    const bool has_shard_recipe = shard_recipe != infrast::OriginiumShardRecipe::Default;
++    m_mfg_task_ptr->set_originium_shard_recipe(shard_recipe);
++    m_replenish_task_ptr->set_originium_shard_recipe(shard_recipe);
++    m_replenish_task_ptr->set_enable(replenish || has_shard_recipe);
++    m_replenish_task_ptr->set_retry_times(has_shard_recipe ? 0 : AbstractTask::RetryTimesDefault);
+ 
+     if (mode == Mode::Custom && !m_running) {
+         auto filename_opt = params.find<std::string>("filename");
+-- 
+2.56.1
+

@@ -1,0 +1,189 @@
+From fb270796f6bc8c1ed2402d5136133277cff9df04 Mon Sep 17 00:00:00 2001
+From: nemowang <nemowang@outlook.com>
+Date: Tue, 8 Dec 2026 23:56:18 +0800
+Subject: [PATCH] =?UTF-8?q?sss:=20=E5=90=AF=E7=94=A8=E4=BF=9D=E5=85=A8?=
+ =?UTF-8?q?=E5=8E=9F=E7=94=9F=E8=87=AA=E5=8A=A8=E7=BC=96=E9=98=9F=E5=B9=B6?=
+ =?UTF-8?q?=E6=94=AF=E6=8C=81=E5=A4=96=E9=83=A8=E4=BC=A0=E5=85=A5=20format?=
+ =?UTF-8?q?ion=5Fopers?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- BattleFormationTask 针对 SSSCopilot 适配顶部快捷编队入口与确认按钮兜底
+- SSSCopilotTask 支持 formation / formation_opers / ignore_requirements 参数并在阵容确认页直接衔接
+---
+ src/MaaCore/Task/Interface/SSSCopilotTask.cpp | 41 ++++++-----
+ .../Miscellaneous/BattleFormationTask.cpp     | 68 +++++++++++++++++--
+ 2 files changed, 88 insertions(+), 21 deletions(-)
+
+diff --git a/src/MaaCore/Task/Interface/SSSCopilotTask.cpp b/src/MaaCore/Task/Interface/SSSCopilotTask.cpp
+index e798f01..ae69e77 100644
+--- a/src/MaaCore/Task/Interface/SSSCopilotTask.cpp
++++ b/src/MaaCore/Task/Interface/SSSCopilotTask.cpp
+@@ -1,5 +1,6 @@
+ #include "SSSCopilotTask.h"
+ 
++#include "Config/Miscellaneous/CopilotConfig.h"
+ #include "Config/Miscellaneous/SSSCopilotConfig.h"
+ #include "Config/TaskData.h"
+ #include "Task/Miscellaneous/BattleFormationTask.h"
+@@ -17,7 +18,8 @@ asst::SSSCopilotTask::SSSCopilotTask(const AsstCallback& callback, Assistant* in
+ {
+     LogTraceFunction;
+ 
+-    m_begin_task_ptr->set_tasks({ inst_string() + "@SSSBegin", "SSSStartFighting" })
++    m_begin_task_ptr->set_tasks({ inst_string() + "@SSSBegin", "SSSTeamConfirm", "SSSStartFighting" })
++        .set_times_limit("SSSTeamConfirm", 0)
+         .set_times_limit("SSSStartFighting", 0)
+         .set_ignore_error(false);
+     m_subtasks.emplace_back(m_begin_task_ptr);
+@@ -59,21 +61,28 @@ bool asst::SSSCopilotTask::set_params(const json::value& params)
+         Task.get<OcrTaskInfo>(inst_string() + "@SSSBuffChoose")->text = { buff };
+     }
+ 
+-    // bool with_formation = params.get("formation", false);
+-    // m_formation_task_ptr->set_enable(with_formation);
+-
+-    // std::string support_unit_name = params.get("support_unit_name", std::string());
+-    // m_formation_task_ptr->set_support_unit_name(std::move(support_unit_name));
+-
+-    // BattleFormationTask::AdditionalFormation additional_formation {
+-    //     .filter = BattleFormationTask::Filter::Cost,
+-    //     .double_click_filter = true,
+-    //     .role_counts = SSSCopilot.get_data().tool_men,
+-    // };
+-    // m_formation_task_ptr->append_additional_formation(std::move(additional_formation));
+-
+-    // 暂时不支持自动编队
+-    m_formation_task_ptr->set_enable(false);
++    bool with_formation = params.get("formation", false);
++    m_formation_task_ptr->set_enable(with_formation);
++    m_formation_task_ptr->set_ignore_requirements(params.get("ignore_requirements", true));
++    if (auto opers_opt = params.find<json::array>("formation_opers")) {
++        battle::copilot::OperUsageGroups assigned;
++        assigned.reserve(opers_opt->size());
++        for (const auto& item : opers_opt.value()) {
++            auto oper = CopilotConfig::parse_oper_usage(item);
++            if (!oper || oper->name.empty()) {
++                Log.error("SSSCopilotTask invalid formation_opers entry");
++                return false;
++            }
++            battle::copilot::OperUsageGroup group;
++            group.name = oper->name;
++            group.opers.emplace_back(std::move(*oper));
++            assigned.emplace_back(std::move(group));
++        }
++        m_formation_task_ptr->set_assigned_groups(std::move(assigned));
++    }
++    else {
++        m_formation_task_ptr->set_assigned_groups(std::nullopt);
++    }
+ 
+     size_t loop_times = params.get("loop_times", 1);
+     if (loop_times > 1) {
+diff --git a/src/MaaCore/Task/Miscellaneous/BattleFormationTask.cpp b/src/MaaCore/Task/Miscellaneous/BattleFormationTask.cpp
+index d61d724..b91d7d5 100644
+--- a/src/MaaCore/Task/Miscellaneous/BattleFormationTask.cpp
++++ b/src/MaaCore/Task/Miscellaneous/BattleFormationTask.cpp
+@@ -15,9 +15,29 @@
+ #include "Vision/Matcher.h"
+ #include "Vision/Miscellaneous/PipelineAnalyzer.h"
+ #include "Vision/MultiMatcher.h"
++#include "Vision/OCRer.h"
+ #include "Vision/Oper/OperNameAnalyzer.h"
+ #include "Vision/RegionOCRer.h"
+ 
++namespace
++{
++std::optional<asst::Rect> find_ocr_exact(const cv::Mat& img, const asst::Rect& roi, const std::string& target)
++{
++    asst::OCRer ocr(img);
++    ocr.set_roi(roi);
++    asst::OCRerConfig::Params params;
++    params.required = { { target, target } };
++    params.full_match = true;
++    params.use_raw = false;
++    ocr.set_params(std::move(params));
++    auto res_opt = ocr.analyze();
++    if (!res_opt || res_opt->empty()) {
++        return std::nullopt;
++    }
++    return res_opt->front().rect;
++}
++} // namespace
++
+ asst::BattleFormationTask::BattleFormationTask(
+     const AsstCallback& callback,
+     Assistant* inst,
+@@ -560,10 +580,27 @@ std::vector<asst::BattleFormationTask::QuickFormationOper>
+ 
+ bool asst::BattleFormationTask::enter_selection_page(const cv::Mat& img)
+ {
+-    bool ret = ProcessTask(*this, { "BattleQuickFormation" }).set_reusable_image(img).set_retry_times(3).run();
+-    if (!ret) {
+-        LogError << __FUNCTION__ << "| Cannot enter quick formation page";
+-        return false;
++    if (m_data_resource == DataResource::SSSCopilot) {
++        const Rect quick_roi { 948, 12, 326, 72 };
++        auto rect = find_ocr_exact(img, quick_roi, "快捷编队");
++        if (!rect) {
++            rect = find_ocr_exact(ctrler()->get_image(), quick_roi, "快捷编队");
++        }
++        if (!rect) {
++            LogError << __FUNCTION__ << "| Cannot find SSS quick formation button";
++            return false;
++        }
++        ctrler()->click(*rect);
++        sleep(800);
++        // Click Clear once to ensure an empty selection and expand the role filter sidebar.
++        ProcessTask(*this, { "BattleQuickFormationClear" }).set_retry_times(5).run();
++    }
++    else {
++        bool ret = ProcessTask(*this, { "BattleQuickFormation" }).set_reusable_image(img).set_retry_times(3).run();
++        if (!ret) {
++            LogError << __FUNCTION__ << "| Cannot enter quick formation page";
++            return false;
++        }
+     }
+ 
+     auto opers_result = analyzer_opers(ctrler()->get_image());
+@@ -818,7 +855,17 @@ void asst::BattleFormationTask::swipe_to_the_left(int times)
+ 
+ bool asst::BattleFormationTask::confirm_selection()
+ {
+-    return ProcessTask(*this, { "BattleQuickFormationConfirm" }).run();
++    if (ProcessTask(*this, { "BattleQuickFormationConfirm" }).set_retry_times(3).run()) {
++        return true;
++    }
++    if (m_data_resource == DataResource::SSSCopilot) {
++        if (auto rect = find_ocr_exact(ctrler()->get_image(), Rect { 980, 642, 270, 68 }, "确认")) {
++            ctrler()->click(*rect);
++            sleep(1000);
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ bool asst::BattleFormationTask::click_role_table(battle::Role role)
+@@ -950,6 +997,17 @@ bool asst::BattleFormationTask::select_formation(int select_index, const cv::Mat
+ 
+ bool asst::BattleFormationTask::is_formation_valid(cv::Mat& img) const
+ {
++    if (m_data_resource == DataResource::SSSCopilot) {
++        const Rect quick_roi { 948, 12, 326, 72 };
++        for (int retry = 0; retry <= 20 && !need_exit(); ++retry) {
++            if (find_ocr_exact(img, quick_roi, "快捷编队").has_value()) {
++                return true;
++            }
++            sleep(500);
++            img = ctrler()->get_image();
++        }
++        return false;
++    }
+     const static auto start_task = Task.get("BattleStartAll");
+     static const std::string valid_task = "BattleStartPre@BattleQuickFormation";
+     static const std::string invalid_task = "BattleFormationInvalid";
+-- 
+2.56.1
+

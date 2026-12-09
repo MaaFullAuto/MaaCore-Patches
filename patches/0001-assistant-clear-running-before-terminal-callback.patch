@@ -1,0 +1,95 @@
+From 36d441c46f428455d449ff5022867bbbe15d3e48 Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Fri, 4 Dec 2026 03:15:05 +0800
+Subject: [PATCH] assistant: clear running state before terminal callbacks
+
+---
+ src/MaaCore/Assistant.cpp | 50 +++++++++++++++++++++++++++++----------
+ 1 file changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/src/MaaCore/Assistant.cpp b/src/MaaCore/Assistant.cpp
+index 9869d1d..5e2a341 100644
+--- a/src/MaaCore/Assistant.cpp
++++ b/src/MaaCore/Assistant.cpp
+@@ -699,9 +699,14 @@ void Assistant::working_proc()
+                     append_error();
+                 }
+             }
++            else if (m_thread_idle) {
++                finished_tasks.clear();
++                m_running = false;
++                append_callback(AsstMsg::TaskChainStopped, callback_json);
++                continue;
++            }
+             else {
+-                auto msg = m_thread_idle ? AsstMsg::TaskChainStopped
+-                                         : (ret ? AsstMsg::TaskChainCompleted : AsstMsg::TaskChainError);
++                auto msg = ret ? AsstMsg::TaskChainCompleted : AsstMsg::TaskChainError;
+                 if (msg == AsstMsg::TaskChainError) {
+                     save_fail_img();
+                 }
+@@ -710,31 +715,50 @@ void Assistant::working_proc()
+ 
+             if (m_thread_idle) {
+                 finished_tasks.clear();
+-                if (exception_kind != TaskExceptionKind::None) {
+-                    if (exception_kind == TaskExceptionKind::OutOfMemory) {
+-                        best_effort([&] { clear_cache(); });
+-                        best_effort([&] { append_callback(AsstMsg::TaskChainStopped, callback_json); });
+-                    }
+-                    else {
+-                        clear_cache();
+-                        append_callback(AsstMsg::TaskChainStopped, callback_json);
+-                    }
++                if (exception_kind == TaskExceptionKind::OutOfMemory) {
++                    best_effort([&] { clear_cache(); });
++                    m_running = false;
++                    best_effort([&] { append_callback(AsstMsg::TaskChainStopped, callback_json); });
++                }
++                else if (exception_kind != TaskExceptionKind::None) {
++                    clear_cache();
++                    m_running = false;
++                    append_callback(AsstMsg::TaskChainStopped, callback_json);
++                }
++                else {
++                    m_running = false;
++                    append_callback(AsstMsg::TaskChainStopped, callback_json);
+                 }
+                 continue;
+             }
+ 
++            lock.lock();
++            if (m_thread_idle) {
++                finished_tasks.clear();
++                m_running = false;
++                lock.unlock();
++                append_callback(AsstMsg::TaskChainStopped, callback_json);
++                continue;
++            }
++
+             if (m_tasks_list.empty()) {
+                 callback_json["finished_tasks"] = json::array(finished_tasks);
+-                append_callback(AsstMsg::AllTasksCompleted, callback_json);
+                 finished_tasks.clear();
+                 clear_cache();
++                m_thread_idle = true;
++                m_running = false;
++                lock.unlock();
++                append_callback(AsstMsg::AllTasksCompleted, callback_json);
++                continue;
+             }
+ 
+             const int delay = Config.get_options().task_delay;
+-            lock.lock();
+             m_condvar.wait_for(lock, std::chrono::milliseconds(delay), [&]() -> bool { return m_thread_idle; });
+ 
+             if (m_thread_idle) {
++                finished_tasks.clear();
++                m_running = false;
++                lock.unlock();
+                 append_callback(AsstMsg::TaskChainStopped, callback_json);
+             }
+         }
+-- 
+2.56.1
+

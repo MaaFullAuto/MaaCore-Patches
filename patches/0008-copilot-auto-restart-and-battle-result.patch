@@ -1,0 +1,1213 @@
+From 8ccbe61d3b1f25a720b63b1d4ff2f310c3bd787a Mon Sep 17 00:00:00 2001
+From: nemowang <nemowang@outlook.com>
+Date: Fri, 4 Dec 2026 03:38:18 +0800
+Subject: [PATCH] =?UTF-8?q?copilot:=20=E6=94=AF=E6=8C=81=E4=BD=9C=E4=B8=9A?=
+ =?UTF-8?q?=E6=BC=8F=E6=80=AA=E5=BC=83=E6=88=98=E3=80=81=E8=87=AA=E5=8A=A8?=
+ =?UTF-8?q?=E9=87=8D=E5=BC=80=E4=B8=8E=E6=88=98=E6=96=97=E7=BB=93=E6=9E=9C?=
+ =?UTF-8?q?=E5=9B=9E=E8=B0=83?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- BattlefieldMatcher 与 BattleHelper 新增双信号漏怪检测（红心图标 BattleHpFlag2 + HP 数值 OCR 连续下降判定）
+- BattleProcessTask 新增可选漏怪弃战开关（默认关闭），确认漏怪后立即取消选中、弃战并退出战斗循环，兼容 1 血关提前结算场景
+- CopilotTask 新增 auto_restart / auto_restart_times / wait_for_result 可选参数，重写 run() 循环并在结算阶段复用 StageDropsImageAnalyzer 识别星级与磨难状态，发出 CopilotBattleResult 与 CopilotAutoRestart 结构化回调
+---
+ src/MaaCore/Task/BattleHelper.cpp             |  87 +++-
+ src/MaaCore/Task/BattleHelper.h               |  12 +-
+ src/MaaCore/Task/Interface/CopilotTask.cpp    | 487 ++++++++++++++++--
+ src/MaaCore/Task/Interface/CopilotTask.h      |  25 +
+ .../Task/Miscellaneous/BattleFormationTask.h  |   7 +
+ .../Task/Miscellaneous/BattleProcessTask.cpp  |  78 ++-
+ .../Task/Miscellaneous/BattleProcessTask.h    |  10 +
+ .../Vision/Battle/BattlefieldMatcher.cpp      |  94 +++-
+ .../Vision/Battle/BattlefieldMatcher.h        |  13 +
+ 9 files changed, 756 insertions(+), 57 deletions(-)
+
+diff --git a/src/MaaCore/Task/BattleHelper.cpp b/src/MaaCore/Task/BattleHelper.cpp
+index c4a384c..1094793 100644
+--- a/src/MaaCore/Task/BattleHelper.cpp
++++ b/src/MaaCore/Task/BattleHelper.cpp
+@@ -54,6 +54,12 @@ void asst::BattleHelper::clear()
+     m_in_battle = false;
+     m_kills = 0;
+     m_total_kills = 0;
++    m_initial_hp = -1;
++    m_initial_hp_candidate = -1;
++    m_initial_hp_streak = 0;
++    m_cur_hp = -1;
++    m_hp_drop_streak = 0;
++    m_leak_detected = false;
+     m_stopwatch_enabled = false;
+     m_cur_deployment_opers.clear();
+     m_battlefield_opers.clear();
+@@ -93,9 +99,79 @@ bool asst::BattleHelper::speed_up()
+     return ProcessTask(this_task(), { "BattleSpeedUp" }).run();
+ }
+ 
+-bool asst::BattleHelper::abandon()
++bool asst::BattleHelper::abandon(int retry_times)
+ {
+-    return ProcessTask(this_task(), { "RoguelikeBattleExitBegin" }).run();
++    ProcessTask task(this_task(), { "RoguelikeBattleExitBegin" });
++    if (retry_times >= 0) {
++        task.set_retry_times(retry_times);
++    }
++    return task.run();
++}
++
++bool asst::BattleHelper::check_leak(const cv::Mat& image)
++{
++    if (m_leak_detected) {
++        return true;
++    }
++    if (image.empty()) {
++        return false;
++    }
++
++    BattlefieldMatcher analyzer(image);
++    analyzer.set_object_of_interest({ .flag = false, .hp = true });
++    auto result_opt = analyzer.analyze();
++    if (!result_opt) {
++        return false;
++    }
++
++    if (result_opt->hp_leaked_icon) {
++        Log.warn(__FUNCTION__, "| Leak detected by red HP icon (BattleHpFlag2)");
++        m_leak_detected = true;
++        return true;
++    }
++
++    if (result_opt->hp.status == BattlefieldMatcher::MatchStatus::Success && result_opt->hp.value >= 0) {
++        const int hp = result_opt->hp.value;
++        m_cur_hp = hp;
++
++        if (m_initial_hp <= 0) {
++            if (hp > 0) {
++                if (hp == m_initial_hp_candidate) {
++                    ++m_initial_hp_streak;
++                }
++                else {
++                    m_initial_hp_candidate = hp;
++                    m_initial_hp_streak = 1;
++                }
++                if (m_initial_hp_streak >= 2) {
++                    m_initial_hp = hp;
++                    Log.info(__FUNCTION__, "| Initial HP locked:", m_initial_hp);
++                }
++            }
++        }
++        else {
++            if (hp < m_initial_hp) {
++                ++m_hp_drop_streak;
++                Log.warn(
++                    __FUNCTION__,
++                    "| HP drop detected:",
++                    hp,
++                    "<",
++                    m_initial_hp,
++                    "streak:",
++                    m_hp_drop_streak);
++                if (hp == 0 || m_hp_drop_streak >= 2) {
++                    m_leak_detected = true;
++                    return true;
++                }
++            }
++            else {
++                m_hp_drop_streak = 0;
++            }
++        }
++    }
++
++    return false;
+ }
+ 
+ template <typename T>
+@@ -774,6 +850,9 @@ bool asst::BattleHelper::wait_until_end(bool weak, bool do_strategy)
+ 
+     cv::Mat image = m_inst_helper.ctrler()->get_image();
+     while (!m_inst_helper.need_exit() && check_in_battle(image, weak)) {
++        if (!on_battle_loop_frame(image)) {
++            return false;
++        }
+         if (do_strategy) {
+             do_strategic_action(image);
+         }
+@@ -1134,7 +1213,9 @@ bool asst::BattleHelper::move_camera(const std::pair<double, double>& delta, boo
+     if (!keep_kills) {
+         // 还没转场的时候
+         if (m_kills != 0) {
+-            wait_until_end(false);
++            if (!wait_until_end(false)) {
++                return false;
++            }
+         }
+ 
+         m_kills = 0;
+diff --git a/src/MaaCore/Task/BattleHelper.h b/src/MaaCore/Task/BattleHelper.h
+index 3393b5c..1afe1ce 100644
+--- a/src/MaaCore/Task/BattleHelper.h
++++ b/src/MaaCore/Task/BattleHelper.h
+@@ -30,6 +30,8 @@ class BattleHelper
+ public:
+     ~BattleHelper() = default;
+ 
++    bool leak_detected() const noexcept { return m_leak_detected; }
++
+ protected:
+     BattleHelper(Assistant* inst);
+ 
+@@ -46,7 +48,9 @@ protected:
+ 
+     bool pause();
+     bool speed_up();
+-    bool abandon();
++    bool abandon(int retry_times = -1);
++    bool check_leak(const cv::Mat& image);
++    virtual bool on_battle_loop_frame([[maybe_unused]] const cv::Mat& image) { return true; }
+ 
+     bool update_deployment(bool init = false, const cv::Mat& reusable = cv::Mat(), bool need_oper_cost = false);
+     // 更新部署区的干员，仅当存在未识别干员且不处于冷却中return false
+@@ -147,6 +151,12 @@ protected:
+     int m_kills = 0;
+     int m_total_kills = 0;
+     int m_cost = 0;
++    int m_initial_hp = -1;
++    int m_initial_hp_candidate = -1;
++    int m_initial_hp_streak = 0;
++    int m_cur_hp = -1;
++    int m_hp_drop_streak = 0;
++    bool m_leak_detected = false;
+     bool m_stopwatch_enabled = false;
+     std::chrono::steady_clock::time_point m_stopwatch_start_time;
+ 
+diff --git a/src/MaaCore/Task/Interface/CopilotTask.cpp b/src/MaaCore/Task/Interface/CopilotTask.cpp
+index e648ba6..5c90f79 100644
+--- a/src/MaaCore/Task/Interface/CopilotTask.cpp
++++ b/src/MaaCore/Task/Interface/CopilotTask.cpp
+@@ -1,12 +1,18 @@
+ #include "CopilotTask.h"
+ 
++#include <algorithm>
++#include <chrono>
++
+ #include "Arknights-Tile-Pos/TileCalc2.hpp"
+ 
+ #include "Common/AsstBattleDef.h"
++#include "Config/GeneralConfig.h"
+ #include "Config/Miscellaneous/BattleDataConfig.h"
+ #include "Config/Miscellaneous/CopilotConfig.h"
+ #include "Config/Miscellaneous/OperBoxDataConfig.h"
+ #include "Config/TaskData.h"
++#include "Controller/Controller.h"
++#include "Task/AbstractTaskPlugin.h"
+ #include "Task/Fight/MedicineCounterTaskPlugin.h"
+ #include "Task/Miscellaneous/BattleFormationTask.h"
+ #include "Task/Miscellaneous/BattleProcessTask.h"
+@@ -14,11 +20,170 @@
+ #include "Task/ProcessTask.h"
+ #include "Utils/Logger.hpp"
+ #include "Utils/Platform.hpp"
++#include "Vision/Miscellaneous/StageDropsImageAnalyzer.h"
++
++namespace
++{
++class CopilotSettlementObserverPlugin final : public asst::AbstractTaskPlugin
++{
++public:
++    CopilotSettlementObserverPlugin(
++        const asst::AsstCallback& callback,
++        asst::Assistant* inst,
++        std::string_view task_chain,
++        bool stop_on_defeat) :
++        AbstractTaskPlugin(callback, inst, task_chain),
++        m_stop_on_defeat(stop_on_defeat)
++    {
++        set_retry_times(0);
++    }
++
++    virtual ~CopilotSettlementObserverPlugin() override = default;
++
++    virtual bool verify(asst::AsstMsg msg, const json::value& details) const override
++    {
++        m_pending_event = Event::None;
++        if (msg != asst::AsstMsg::SubTaskCompleted || details.get("subtask", std::string()) != "ProcessTask") {
++            return false;
++        }
++
++        const std::string task = details.get("details", "task", std::string());
++        if (task == "Copilot@FightMissionFailed" || task == "Copilot@FightMissionFailed-Bypass") {
++            m_pending_event = Event::Defeat;
++            return true;
++        }
++        if (task == "Copilot@EndOfAction-Sandbox") {
++            m_pending_event = Event::Sandbox;
++            return true;
++        }
++        if (task == "Copilot@EndOfAction" || task == "Copilot@EndOfAction-Bypass") {
++            m_pending_event = Event::Victory;
++            return true;
++        }
++        return false;
++    }
++
++    const std::string& outcome() const noexcept { return m_outcome; }
++    int stars() const noexcept { return m_stars; }
++    bool is_adverse() const noexcept { return m_is_adverse; }
++
++protected:
++    virtual bool _run() override
++    {
++        switch (m_pending_event) {
++        case Event::Defeat:
++            m_outcome = "defeat";
++            m_stars = 0;
++            m_is_adverse = false;
++            if (m_stop_on_defeat && m_task_ptr != nullptr) {
++                m_task_ptr->set_enable(false);
++            }
++            break;
++
++        case Event::Sandbox:
++            if (m_outcome == "unknown") {
++                m_outcome = "sandbox";
++                m_stars = 0;
++                m_is_adverse = false;
++            }
++            break;
++
++        case Event::Victory:
++            if (m_outcome == "unknown") {
++                m_outcome = "victory";
++                poll_stars();
++            }
++            break;
++
++        case Event::None:
++            break;
++        }
++        return true;
++    }
++
++private:
++    enum class Event
++    {
++        None,
++        Victory,
++        Defeat,
++        Sandbox,
++    };
++
++    void poll_stars()
++    {
++        constexpr auto max_poll = std::chrono::milliseconds(4000);
++        constexpr int poll_interval_ms = 300;
++        const auto start = std::chrono::steady_clock::now();
++
++        int best_stars = 0;
++        bool best_adverse = false;
++        int last_stars = 0;
++        int stable_count = 0;
++
++        cv::Mat img;
++        if (auto hit = get_hit_image(); hit && !hit->empty()) {
++            img = *hit;
++        }
++
++        while (!need_exit()) {
++            if (img.empty()) {
++                img = ctrler()->get_image();
++            }
++            if (!img.empty()) {
++                asst::StageDropsImageAnalyzer analyzer(img);
++                analyzer.analyze_stars();
++                const int stars = analyzer.get_stars();
++                const bool adverse = analyzer.is_adverse();
++                if (stars > 0 && stars >= best_stars) {
++                    best_stars = stars;
++                    best_adverse = adverse;
++                }
++                if (stars >= 3) {
++                    break;
++                }
++                if (stars > 0) {
++                    if (stars == last_stars) {
++                        ++stable_count;
++                    }
++                    else {
++                        last_stars = stars;
++                        stable_count = 1;
++                    }
++                    if (stable_count >= 3) {
++                        break;
++                    }
++                }
++            }
++            if (std::chrono::steady_clock::now() - start >= max_poll) {
++                break;
++            }
++            if (!sleep(poll_interval_ms)) {
++                break;
++            }
++            img = cv::Mat();
++        }
++
++        m_stars = best_stars;
++        m_is_adverse = best_adverse;
++    }
++
++    bool m_stop_on_defeat = false;
++    mutable Event m_pending_event = Event::None;
++    std::string m_outcome = "unknown";
++    int m_stars = 0;
++    bool m_is_adverse = false;
++};
++} // namespace
+ 
+ asst::CopilotTask::CopilotTask(const AsstCallback& callback, Assistant* inst) :
+     InterfaceTask(callback, inst, TaskType),
+     m_multi_copilot_plugin_ptr(std::make_shared<MultiCopilotTaskPlugin>(callback, inst, TaskType)),
++    m_start_1_task_ptr(std::make_shared<ProcessTask>(callback, inst, TaskType)),
++    m_medicine_task_ptr(std::make_shared<ProcessTask>(callback, inst, TaskType)),
+     m_formation_task_ptr(std::make_shared<BattleFormationTask>(callback, inst, TaskType)),
++    m_start_2_task_ptr(std::make_shared<ProcessTask>(callback, inst, TaskType)),
++    m_start_3_task_ptr(std::make_shared<ProcessTask>(callback, inst, TaskType)),
+     m_battle_task_ptr(std::make_shared<BattleProcessTask>(callback, inst, TaskType)),
+     m_stop_task_ptr(std::make_shared<ProcessTask>(callback, inst, TaskType))
+ {
+@@ -29,11 +194,9 @@ asst::CopilotTask::CopilotTask(const AsstCallback& callback, Assistant* inst) :
+     m_multi_copilot_plugin_ptr->set_battle_task_ptr(m_battle_task_ptr);
+     m_subtasks.emplace_back(m_multi_copilot_plugin_ptr);
+ 
+-    auto start_1_tp = std::make_shared<ProcessTask>(callback, inst, TaskType);
+-    start_1_tp->set_tasks({ "BattleStartPre" }).set_retry_times(3).set_ignore_error(true);
+-    m_subtasks.emplace_back(start_1_tp);
++    m_start_1_task_ptr->set_tasks({ "BattleStartPre" }).set_retry_times(3).set_ignore_error(true);
++    m_subtasks.emplace_back(m_start_1_task_ptr);
+ 
+-    m_medicine_task_ptr = std::make_shared<ProcessTask>(callback, inst, TaskType);
+     m_medicine_task_ptr->set_tasks({ "BattleStartPre@UseMedicine", "BattleStartPre@BattleQuickFormation" })
+         .set_ignore_error(true);
+     m_medicine_task_ptr->register_plugin<MedicineCounterTaskPlugin>()->set_count(999'999);
+@@ -41,14 +204,12 @@ asst::CopilotTask::CopilotTask(const AsstCallback& callback, Assistant* inst) :
+ 
+     m_subtasks.emplace_back(m_formation_task_ptr)->set_retry_times(0);
+ 
+-    auto start_2_tp = std::make_shared<ProcessTask>(callback, inst, TaskType);
+-    start_2_tp->set_tasks({ "BattleStartAll" }).set_retry_times(3).set_ignore_error(false);
+-    m_subtasks.emplace_back(start_2_tp);
++    m_start_2_task_ptr->set_tasks({ "BattleStartAll" }).set_retry_times(3).set_ignore_error(false);
++    m_subtasks.emplace_back(m_start_2_task_ptr);
+ 
+     // 跳过“以下干员出战后将被禁用，是否继续？”对话框
+-    auto start_3_tp = std::make_shared<ProcessTask>(callback, inst, TaskType);
+-    start_3_tp->set_tasks({ "SkipForbiddenOperConfirm", "Stop" }).set_ignore_error(false);
+-    m_subtasks.emplace_back(start_3_tp);
++    m_start_3_task_ptr->set_tasks({ "SkipForbiddenOperConfirm", "Stop" }).set_ignore_error(false);
++    m_subtasks.emplace_back(m_start_3_task_ptr);
+ 
+     m_subtasks.emplace_back(m_battle_task_ptr)->set_retry_times(0);
+ 
+@@ -56,6 +217,252 @@ asst::CopilotTask::CopilotTask(const AsstCallback& callback, Assistant* inst) :
+     m_subtasks.emplace_back(m_stop_task_ptr);
+ }
+ 
++bool asst::CopilotTask::run()
++{
++    LogTraceFunction;
++
++    if (!m_enable) {
++        Log.info("task disabled, pass", basic_info().to_string());
++        return true;
++    }
++
++    if (!m_auto_restart && !m_wait_for_result && !m_stop_enabled && m_run_count <= 1) {
++        return InterfaceTask::run();
++    }
++
++    m_running = true;
++    const int task_delay = Config.get_options().task_delay;
++
++    for (size_t run_index = 0; run_index < m_run_count; ++run_index) {
++        if (need_exit()) {
++            return false;
++        }
++
++        if (!run_stage_with_restart(run_index)) {
++            return false;
++        }
++
++        if (run_index + 1 < m_run_count && !sleep(task_delay)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++bool asst::CopilotTask::run_stage_with_restart(size_t run_index)
++{
++    LogTraceFunction;
++
++    const int task_delay = Config.get_options().task_delay;
++    auto run_subtask = [&](const std::shared_ptr<AbstractTask>& task, bool delay_after = true) -> bool {
++        if (need_exit()) {
++            return false;
++        }
++        if (!task || !task->get_enable()) {
++            return true;
++        }
++        task->set_task_id(m_task_id);
++        if (!task->run() && !task->get_ignore_error()) {
++            return false;
++        }
++        if (delay_after && !sleep(task_delay)) {
++            return false;
++        }
++        return true;
++    };
++
++    // MultiCopilotTaskPlugin 仅在每个关卡开始时执行一次，重启尝试中严禁重跑（其内部会递增 m_index_current）
++    if (m_multi_copilot_plugin_ptr->get_enable()) {
++        if (!run_subtask(m_multi_copilot_plugin_ptr)) {
++            return false;
++        }
++    }
++
++    if (m_auto_restart) {
++        emit_auto_restart("Enabled", 0, "None", run_index);
++    }
++
++    int restart_count = 0;
++    while (!need_exit()) {
++        const int attempt = restart_count + 1;
++        const bool need_formation =
++            m_formation_task_ptr->get_enable() && (restart_count == 0 || m_use_support_unit);
++
++        if (restart_count > 0 && need_formation) {
++            m_formation_task_ptr->reset_formation_cache();
++        }
++
++        if (!run_subtask(m_start_1_task_ptr)) {
++            return false;
++        }
++        if (!run_subtask(m_medicine_task_ptr)) {
++            return false;
++        }
++        if (need_formation && !run_subtask(m_formation_task_ptr)) {
++            return false;
++        }
++        if (!run_subtask(m_start_2_task_ptr)) {
++            return false;
++        }
++        if (!run_subtask(m_start_3_task_ptr)) {
++            return false;
++        }
++        if (!run_subtask(m_battle_task_ptr, false)) {
++            return false;
++        }
++        if (need_exit()) {
++            return false;
++        }
++        if (m_stop_enabled && !m_battle_task_ptr->was_abandoned_on_leak()) {
++            if (!sleep(task_delay)) {
++                return false;
++            }
++        }
++
++        std::string stage_name = m_multi_copilot_plugin_ptr->get_enable() ? Copilot.get_stage_name() : m_stage_name;
++        if (stage_name.empty()) {
++            stage_name = Copilot.get_stage_name();
++        }
++
++        std::string outcome = "unknown";
++        int stars = 0;
++        bool is_adverse = false;
++        bool leaked = m_battle_task_ptr->was_abandoned_on_leak() || m_battle_task_ptr->leak_detected();
++        std::string_view restart_reason = "None";
++        bool stop_ok = true;
++
++        if (m_battle_task_ptr->was_abandoned_on_leak()) {
++            outcome = "abandoned_leak";
++            stars = 0;
++            is_adverse = false;
++            leaked = true;
++            restart_reason = "EnemyLeak";
++        }
++        else if (m_stop_enabled && !m_stop_tasks.empty()) {
++            ProcessTask stop_task(*this, m_stop_tasks);
++            stop_task.set_task_id(m_task_id);
++            auto observer =
++                stop_task.register_plugin<CopilotSettlementObserverPlugin>(m_auto_restart || m_wait_for_result);
++            stop_ok = stop_task.run();
++            if (need_exit()) {
++                return false;
++            }
++            outcome = observer->outcome();
++            stars = observer->stars();
++            is_adverse = observer->is_adverse();
++            if (outcome == "defeat") {
++                restart_reason = "MissionFailed";
++            }
++        }
++
++        const bool is_restartable_failure = (outcome == "abandoned_leak" || outcome == "defeat");
++        const bool will_restart =
++            m_auto_restart && is_restartable_failure && (restart_count < m_auto_restart_times);
++
++        emit_battle_result(stage_name, outcome, stars, is_adverse, leaked, attempt, will_restart);
++
++        if (m_auto_restart && is_restartable_failure) {
++            if (will_restart) {
++                ++restart_count;
++                emit_auto_restart("Restarting", restart_count, restart_reason, run_index);
++                if (!recover_to_stage_prep()) {
++                    return false;
++                }
++                continue;
++            }
++            else {
++                emit_auto_restart("LimitReached", restart_count, restart_reason, run_index);
++                recover_to_stage_prep();
++                return false;
++            }
++        }
++
++        if (outcome == "defeat" || !stop_ok) {
++            return false;
++        }
++
++        if (m_auto_restart && restart_count > 0) {
++            emit_auto_restart("Recovered", restart_count, "None", run_index);
++        }
++
++        return true;
++    }
++
++    return false;
++}
++
++bool asst::CopilotTask::recover_to_stage_prep()
++{
++    LogTraceFunction;
++
++    if (need_exit()) {
++        return false;
++    }
++
++    constexpr int MaxRecoveryClicks = 40;
++    ProcessTask recovery(*this, { "Copilot@ClickCornerUntilStartButton" });
++    recovery.set_task_id(m_task_id);
++    recovery.set_times_limit("Copilot@ClickCornerUntilStartButton", MaxRecoveryClicks)
++        .set_times_limit("Copilot@ClickCornerUntilStartButton@LoadingIcon", MaxRecoveryClicks);
++    const bool ok = recovery.run();
++    if (need_exit()) {
++        return false;
++    }
++
++    const std::string& last_task = recovery.get_last_task_name();
++    const bool reached_prep =
++        last_task == "Copilot@BattleStartPreFlag" || last_task == "Copilot@BattleStartPreFlag-Return";
++    if (!ok || !reached_prep) {
++        Log.warn(__FUNCTION__, "| Recovery did not reach stage prep screen, ok:", ok, "last_task:", last_task);
++        return false;
++    }
++
++    return sleep(Config.get_options().task_delay);
++}
++
++void asst::CopilotTask::emit_battle_result(
++    const std::string& stage_name,
++    const std::string& outcome,
++    int stars,
++    bool is_adverse,
++    bool leaked,
++    int attempt,
++    bool will_restart)
++{
++    json::value info = basic_info_with_what("CopilotBattleResult");
++    info["details"] = json::object {
++        { "stage_name", stage_name },
++        { "outcome", outcome },
++        { "stars", stars },
++        { "is_adverse", is_adverse },
++        { "leaked", leaked },
++        { "attempt", attempt },
++        { "will_restart", will_restart },
++    };
++    Log.info(__FUNCTION__, info["details"].to_string());
++    callback(AsstMsg::SubTaskExtraInfo, info);
++}
++
++void asst::CopilotTask::emit_auto_restart(
++    std::string_view state,
++    int times,
++    std::string_view reason,
++    size_t run_index)
++{
++    json::value info = basic_info_with_what("CopilotAutoRestart");
++    info["details"] = json::object {
++        { "state", std::string(state) },
++        { "times", times },
++        { "max_times", m_auto_restart_times },
++        { "reason", std::string(reason) },
++        { "run_index", static_cast<int>(run_index) },
++        { "run_count", static_cast<int>(m_run_count) },
++    };
++    Log.info(__FUNCTION__, info["details"].to_string());
++    callback(AsstMsg::SubTaskExtraInfo, info);
++}
++
+ bool asst::CopilotTask::set_params(const json::value& params)
+ {
+     LogTraceFunction;
+@@ -79,6 +486,9 @@ bool asst::CopilotTask::set_params(const json::value& params)
+     std::string support_unit_name = params.get("support_unit_name", std::string());
+     std::string operbox_data_path = params.get("operbox_data_path", std::string());  // 干员辅助编队数据路径, 为空则禁用
+     bool use_operbox = !operbox_data_path.empty();
++    bool auto_restart = params.get("auto_restart", false);
++    int auto_restart_times = std::clamp(params.get("auto_restart_times", 3), 1, 999);
++    bool wait_for_result = params.get("wait_for_result", false);
+ 
+     if (use_operbox) {
+         // 预检失败回调按编队缺干员协议从编队任务对象发出，GUI 侧直接复用 OperatorMissing 分支处理
+@@ -175,14 +585,7 @@ bool asst::CopilotTask::set_params(const json::value& params)
+             configs_cvt.emplace_back(std::move(config_cvt));
+         }
+ 
+-        size_t count = configs_cvt.size();
+-        // 追加任务
+-        m_subtasks.reserve(m_subtasks.size() * count);
+-        // 保存原始大小
+-        size_t original_size = m_subtasks.size();
+-        for (size_t i = 1; i < count; ++i) {
+-            m_subtasks.insert(m_subtasks.end(), m_subtasks.begin(), m_subtasks.begin() + original_size);
+-        }
++        m_run_count = configs_cvt.size();
+         m_multi_copilot_plugin_ptr->set_multi_copilot_config(std::move(configs_cvt));
+         m_has_subtasks_duplicate = true;
+ 
+@@ -227,32 +630,44 @@ bool asst::CopilotTask::set_params(const json::value& params)
+ 
+     m_battle_task_ptr->set_formation_task_ptr(m_formation_task_ptr->get_opers_in_formation());
+ 
+-    size_t loop_times = params.get("loop_times", 1);
++    m_auto_restart = auto_restart;
++    m_auto_restart_times = auto_restart_times;
++    m_wait_for_result = wait_for_result;
++    m_use_support_unit = (support_unit_usage != SupportUnitUsage::None);
++    m_battle_task_ptr->set_abandon_on_leak(m_auto_restart);
++
++    int loop_times = params.get("loop_times", 1);
+     if (m_multi_copilot_plugin_ptr->get_enable()) {
+         // 如果没三星就中止
+         // 悖论模拟不需要强制三星，因为练度等关系有概率不过，反正不消耗理智，走单独的退出逻辑
+         // EDIT: UI 上取消勾选需要按顺序，非三星通关会导致取消的内容错误
+-        /* if (m_paradox_task_ptr->get_enable()) {
+-             m_stop_task_ptr->set_tasks({ "ClickCornerUntilReturnButton" });
+-         }
+-         else {
+-             m_stop_task_ptr->set_tasks({ "Copilot@WaitUntilEndOfAction" });
+-         }*/
+-        m_stop_task_ptr->set_tasks({ "Copilot@WaitUntilEndOfAction" }); // 带三星检查
+-        m_stop_task_ptr->set_enable(true);
++        m_battle_task_ptr->set_wait_until_end(true);
++        m_stop_tasks = { "Copilot@WaitUntilEndOfAction" }; // 带三星检查
++        m_stop_enabled = true;
+     }
+-    else if (loop_times > 1) {
+-        m_stop_task_ptr->set_tasks({ "ClickCornerUntilStartButton" });
+-        m_stop_task_ptr->set_enable(true);
++    else {
++        m_run_count = loop_times > 1 ? static_cast<size_t>(loop_times) : 1;
++        if (loop_times > 1) {
++            m_has_subtasks_duplicate = true;
++        }
+ 
+-        // 追加
+-        m_subtasks.reserve(m_subtasks.size() * loop_times);
+-        size_t original_size = m_subtasks.size();
+-        for (size_t i = 1; i < loop_times; ++i) {
+-            m_subtasks.insert(m_subtasks.end(), m_subtasks.begin(), m_subtasks.begin() + original_size);
++        m_battle_task_ptr->set_wait_until_end(m_auto_restart || m_wait_for_result);
++        if (m_auto_restart || m_wait_for_result) {
++            m_stop_tasks = { "Copilot@WaitUntilEndOfAction-Bypass" };
++            m_stop_enabled = true;
++        }
++        else if (loop_times > 1) {
++            m_stop_tasks = { "ClickCornerUntilStartButton" };
++            m_stop_enabled = true;
++        }
++        else {
++            m_stop_tasks.clear();
++            m_stop_enabled = false;
+         }
+-        m_has_subtasks_duplicate = true;
+     }
++
++    m_stop_task_ptr->set_tasks(m_stop_tasks);
++    m_stop_task_ptr->set_enable(m_stop_enabled);
+     return true;
+ }
+ 
+diff --git a/src/MaaCore/Task/Interface/CopilotTask.h b/src/MaaCore/Task/Interface/CopilotTask.h
+index 21e844c..b06e1fa 100644
+--- a/src/MaaCore/Task/Interface/CopilotTask.h
++++ b/src/MaaCore/Task/Interface/CopilotTask.h
+@@ -3,6 +3,9 @@
+ 
+ #include <memory>
+ #include <meojson/json.hpp>
++#include <string>
++#include <string_view>
++#include <vector>
+ 
+ namespace asst
+ {
+@@ -32,19 +35,41 @@ public:
+     CopilotTask(const AsstCallback& callback, Assistant* inst);
+     virtual ~CopilotTask() override = default;
+ 
++    virtual bool run() override;
+     virtual bool set_params(const json::value& params) override;
+ 
+     std::string get_stage_name() const { return m_stage_name; }
+ 
+ private:
+     std::optional<std::filesystem::path> parse_copilot_filename(const std::string& name);
++    bool run_stage_with_restart(size_t run_index);
++    bool recover_to_stage_prep();
++    void emit_battle_result(
++        const std::string& stage_name,
++        const std::string& outcome,
++        int stars,
++        bool is_adverse,
++        bool leaked,
++        int attempt,
++        bool will_restart);
++    void emit_auto_restart(std::string_view state, int times, std::string_view reason, size_t run_index);
+ 
+     std::shared_ptr<MultiCopilotTaskPlugin> m_multi_copilot_plugin_ptr = nullptr;
++    std::shared_ptr<ProcessTask> m_start_1_task_ptr = nullptr;
+     std::shared_ptr<ProcessTask> m_medicine_task_ptr = nullptr;
+     std::shared_ptr<BattleFormationTask> m_formation_task_ptr = nullptr;
++    std::shared_ptr<ProcessTask> m_start_2_task_ptr = nullptr;
++    std::shared_ptr<ProcessTask> m_start_3_task_ptr = nullptr;
+     std::shared_ptr<BattleProcessTask> m_battle_task_ptr = nullptr;
+     std::shared_ptr<ProcessTask> m_stop_task_ptr = nullptr;
+     std::string m_stage_name;
++    std::vector<std::string> m_stop_tasks;
++    size_t m_run_count = 1;
++    bool m_stop_enabled = false;
++    bool m_auto_restart = false;
++    int m_auto_restart_times = 3;
++    bool m_wait_for_result = false;
++    bool m_use_support_unit = false;
+     bool m_has_subtasks_duplicate = false;
+ };
+ }
+diff --git a/src/MaaCore/Task/Miscellaneous/BattleFormationTask.h b/src/MaaCore/Task/Miscellaneous/BattleFormationTask.h
+index d2fe175..8a1a675 100644
+--- a/src/MaaCore/Task/Miscellaneous/BattleFormationTask.h
++++ b/src/MaaCore/Task/Miscellaneous/BattleFormationTask.h
+@@ -94,6 +94,13 @@ public:
+         m_assigned_groups = std::move(groups);
+     }
+ 
++    // 清除上次编队缓存，用于自动重启且启用助战时强制重新编队（助战位在放弃/失败后会被清空）
++    void reset_formation_cache() noexcept
++    {
++        m_formation.clear();
++        m_formation_last.clear();
++    }
++
+ protected:
+     using OperGroup = battle::copilot::OperUsageGroup;
+ 
+diff --git a/src/MaaCore/Task/Miscellaneous/BattleProcessTask.cpp b/src/MaaCore/Task/Miscellaneous/BattleProcessTask.cpp
+index 50acf08..5e326fc 100644
+--- a/src/MaaCore/Task/Miscellaneous/BattleProcessTask.cpp
++++ b/src/MaaCore/Task/Miscellaneous/BattleProcessTask.cpp
+@@ -49,12 +49,12 @@ bool asst::BattleProcessTask::_run()
+     to_group();
+ 
+     size_t action_size = get_combat_data().actions.size();
+-    for (size_t i = 0; i < action_size && !need_exit() && m_in_battle; ++i) {
++    for (size_t i = 0; i < action_size && !need_exit() && m_in_battle && !m_abandoned_on_leak; ++i) {
+         const auto& action = get_combat_data().actions.at(i);
+         do_action(action, i);
+     }
+ 
+-    if (need_to_wait_until_end()) {
++    if (need_to_wait_until_end() && !need_exit() && m_in_battle && !m_abandoned_on_leak) {
+         wait_until_end(true, need_strategy_during_wait());
+     }
+ 
+@@ -67,6 +67,13 @@ void asst::BattleProcessTask::clear()
+ 
+     m_oper_in_group.clear();
+     m_in_bullet_time = false;
++    m_abandoned_on_leak = false;
++    m_last_leak_check_time = {};
++}
++
++bool asst::BattleProcessTask::on_battle_loop_frame(const cv::Mat& image)
++{
++    return !check_and_abandon_on_leak(image);
+ }
+ 
+ bool asst::BattleProcessTask::set_stage_name(const std::string& stage_name)
+@@ -237,6 +244,9 @@ bool asst::BattleProcessTask::do_action(const battle::copilot::Action& action, s
+ 
+     if (action.pre_delay > 0) {
+         sleep_and_do_strategy(action.pre_delay);
++        if (m_abandoned_on_leak || !m_in_battle || need_exit()) {
++            return false;
++        }
+         if (action.type == ActionType::Deploy) {
+             update_deployment(); // 等待之后画面可能会变化, 更新下干员信息, 但若为非部署动作, 则无需更新
+         }
+@@ -390,6 +400,10 @@ bool asst::BattleProcessTask::do_action(const battle::copilot::Action& action, s
+         break;
+     }
+ 
++    if (m_abandoned_on_leak || !m_in_battle || need_exit()) {
++        return false;
++    }
++
+     sleep_and_do_strategy(action.post_delay);
+ 
+     return ret;
+@@ -477,7 +491,7 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+                     break;
+                 }
+             }
+-            if (!check_in_battle(image)) {
++            if (!check_in_battle(image) || check_and_abandon_on_leak(image)) {
+                 return false;
+             }
+             do_strategy_and_update_image();
+@@ -491,7 +505,7 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+             if (m_kills >= action.kills) {
+                 break;
+             }
+-            if (!check_in_battle(image)) {
++            if (!check_in_battle(image) || check_and_abandon_on_leak(image)) {
+                 return false;
+             }
+             do_strategy_and_update_image();
+@@ -506,7 +520,7 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+             if (m_cost >= action.costs) {
+                 break;
+             }
+-            if (!check_in_battle(image)) {
++            if (!check_in_battle(image) || check_and_abandon_on_leak(image)) {
+                 return false;
+             }
+             do_strategy_and_update_image();
+@@ -517,7 +531,7 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+     if (action.cooling >= 0) {
+         update_image_if_empty();
+         while (!need_exit()) {
+-            if (!update_deployment(false, image)) {
++            if (!update_deployment(false, image) || check_and_abandon_on_leak(image)) {
+                 return false;
+             }
+             size_t cooling_count =
+@@ -537,7 +551,7 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+                 if (elapsed_time() >= action.elapsed_time) {
+                     break;
+                 }
+-                if (!check_in_battle(image)) {
++                if (!check_in_battle(image) || check_and_abandon_on_leak(image)) {
+                     return false;
+                 }
+                 do_strategy_and_update_image();
+@@ -553,7 +567,7 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+         const auto& action_oper = get_name_from_group(action.role, action.name);
+         update_image_if_empty();
+         while (!need_exit()) {
+-            if (!update_deployment(false, image)) {
++            if (!update_deployment(false, image) || check_and_abandon_on_leak(image)) {
+                 return false;
+             }
+             if (auto iter = std::ranges::find_if(
+@@ -569,6 +583,10 @@ bool asst::BattleProcessTask::wait_condition(const Action& action)
+         }
+     }
+ 
++    if (!image.empty() && check_and_abandon_on_leak(image)) {
++        return false;
++    }
++
+     return true;
+ }
+ 
+@@ -596,10 +614,54 @@ void asst::BattleProcessTask::sleep_and_do_strategy(unsigned millisecond)
+     const auto delay = millisecond * 1ms;
+ 
+     cv::Mat image = ctrler()->get_image();
++    if (millisecond == 0) {
++        if (m_abandon_on_leak && !need_exit() && check_in_battle(image)) {
++            check_and_abandon_on_leak(image);
++        }
++        return;
++    }
++
+     while (!need_exit() && check_in_battle(image) && std::chrono::steady_clock::now() - start < delay) {
++        if (check_and_abandon_on_leak(image)) {
++            return;
++        }
+         do_strategic_action(image);
+         std::this_thread::yield();
+ 
+         image = ctrler()->get_image();
+     }
+ }
++
++bool asst::BattleProcessTask::check_and_abandon_on_leak(const cv::Mat& image)
++{
++    if (!m_abandon_on_leak) {
++        return false;
++    }
++    if (m_abandoned_on_leak) {
++        return true;
++    }
++    if (image.empty() || need_exit()) {
++        return false;
++    }
++
++    const auto now = std::chrono::steady_clock::now();
++    const auto min_interval = m_hp_drop_streak > 0 ? std::chrono::milliseconds(100) : std::chrono::milliseconds(250);
++    if (m_last_leak_check_time != std::chrono::steady_clock::time_point {} &&
++        now - m_last_leak_check_time < min_interval) {
++        return false;
++    }
++    m_last_leak_check_time = now;
++
++    if (!check_leak(image)) {
++        return false;
++    }
++
++    Log.warn(__FUNCTION__, "| Leak confirmed, abandoning battle");
++    cancel_oper_selection();
++    if (!abandon(5)) {
++        Log.warn(__FUNCTION__, "| abandon() returned false (battle may have already ended)");
++    }
++    m_abandoned_on_leak = true;
++    m_in_battle = false;
++    return true;
++}
+diff --git a/src/MaaCore/Task/Miscellaneous/BattleProcessTask.h b/src/MaaCore/Task/Miscellaneous/BattleProcessTask.h
+index b2d0024..e6d5644 100644
+--- a/src/MaaCore/Task/Miscellaneous/BattleProcessTask.h
++++ b/src/MaaCore/Task/Miscellaneous/BattleProcessTask.h
+@@ -1,4 +1,6 @@
+ #pragma once
++#include <chrono>
++
+ #include "Task/AbstractTask.h"
+ #include "Task/BattleHelper.h"
+ 
+@@ -18,6 +20,9 @@ public:
+ 
+     void set_wait_until_end(bool wait_until_end) { m_need_to_wait_until_end = wait_until_end; };
+ 
++    void set_abandon_on_leak(bool enable) noexcept { m_abandon_on_leak = enable; }
++    bool was_abandoned_on_leak() const noexcept { return m_abandoned_on_leak; }
++
+     void set_formation_task_ptr(std::shared_ptr<std::unordered_map<battle::OperNameTag, std::string>> value);
+ 
+ protected:
+@@ -26,6 +31,7 @@ protected:
+     virtual AbstractTask& this_task() override { return *this; }
+ 
+     virtual void clear() override;
++    virtual bool on_battle_loop_frame(const cv::Mat& image) override;
+ 
+     virtual bool
+         do_derived_action([[maybe_unused]] const battle::copilot::Action& action, [[maybe_unused]] size_t index)
+@@ -50,12 +56,16 @@ protected:
+     bool wait_condition(const battle::copilot::Action& action);
+     bool enter_bullet_time(battle::Role role, const std::string& name, const std::optional<Point>& location);
+     void sleep_and_do_strategy(unsigned millisecond);
++    bool check_and_abandon_on_leak(const cv::Mat& image);
+ 
+     battle::copilot::CombatData m_combat_data;
+     std::unordered_map</*group*/ battle::OperNameTag, /*oper*/ battle::OperNameTag> m_oper_in_group;
+ 
+     bool m_in_bullet_time = false;
+     bool m_need_to_wait_until_end = false;
++    bool m_abandon_on_leak = false;
++    bool m_abandoned_on_leak = false;
++    std::chrono::steady_clock::time_point m_last_leak_check_time {};
+     std::shared_ptr<std::unordered_map<battle::OperNameTag, std::string>> m_formation_ptr = nullptr;
+ };
+ }
+diff --git a/src/MaaCore/Vision/Battle/BattlefieldMatcher.cpp b/src/MaaCore/Vision/Battle/BattlefieldMatcher.cpp
+index b95f04f..8367fbd 100644
+--- a/src/MaaCore/Vision/Battle/BattlefieldMatcher.cpp
++++ b/src/MaaCore/Vision/Battle/BattlefieldMatcher.cpp
+@@ -34,12 +34,31 @@ void asst::BattlefieldMatcher::set_image_prev(const cv::Mat& image)
+ BattlefieldMatcher::ResultOpt BattlefieldMatcher::analyze() const
+ {
+     Result result;
++    result.object_of_interest = m_object_of_interest;
+ 
++    std::optional<HpFlagResult> hp_flag_res;
+     if (m_object_of_interest.flag) {
+         result.pause_button = pause_button_analyze();
+-        if (!result.pause_button && !hp_flag_analyze() && !kills_flag_analyze() && !cost_symbol_analyze()) {
+-            // flag 表明当前画面是在战斗场景的，不在的就没必要识别了
+-            return std::nullopt;
++        if (!result.pause_button) {
++            hp_flag_res = hp_flag_match();
++            if (!hp_flag_res->found && !kills_flag_analyze() && !cost_symbol_analyze()) {
++                // flag 表明当前画面是在战斗场景的，不在的就没必要识别了
++                return std::nullopt;
++            }
++        }
++    }
++
++    if (hp_flag_res && hp_flag_res->leaked_icon) {
++        result.hp_leaked_icon = true;
++    }
++
++    if (m_object_of_interest.hp) {
++        if (!hp_flag_res) {
++            hp_flag_res = hp_flag_match();
++        }
++        if (hp_flag_res->found) {
++            result.hp_leaked_icon = hp_flag_res->leaked_icon;
++            result.hp = hp_ocr_analyze(hp_flag_res->flag_rect, hp_flag_res->rect_move);
+         }
+     }
+ 
+@@ -250,18 +269,75 @@ bool BattlefieldMatcher::oper_available_analyze(const Rect& roi) const
+     return true;
+ }
+ 
+-bool BattlefieldMatcher::hp_flag_analyze() const
++BattlefieldMatcher::HpFlagResult BattlefieldMatcher::hp_flag_match() const
+ {
++    HpFlagResult res;
++
+     // 识别 HP 的那个蓝白色图标
+     Matcher flag_analyzer(m_image);
+-    flag_analyzer.set_task_info("BattleHpFlag");
+-    if (flag_analyzer.analyze()) {
+-        return true;
++    if (auto hp_task = Task.get("BattleHpFlag")) {
++        flag_analyzer.set_task_info(hp_task);
++        if (auto match_opt = flag_analyzer.analyze()) {
++            res.found = true;
++            res.leaked_icon = false;
++            res.flag_rect = match_opt->rect;
++            res.rect_move = hp_task->rect_move;
++            return res;
++        }
+     }
+ 
+     // 漏怪的时候，那个图标会变成红色的，所以多识别一次
+-    flag_analyzer.set_task_info("BattleHpFlag2");
+-    return flag_analyzer.analyze().has_value();
++    if (auto hp_task2 = Task.get("BattleHpFlag2")) {
++        flag_analyzer.set_task_info(hp_task2);
++        if (auto match_opt = flag_analyzer.analyze()) {
++            res.found = true;
++            res.leaked_icon = true;
++            res.flag_rect = match_opt->rect;
++            res.rect_move = hp_task2->rect_move;
++            return res;
++        }
++    }
++
++    return res;
++}
++
++BattlefieldMatcher::MatchResult<int>
++    BattlefieldMatcher::hp_ocr_analyze(const Rect& flag_rect, const Rect& rect_move) const
++{
++    if (rect_move.empty()) {
++        return {};
++    }
++
++    const Rect roi = correct_rect(flag_rect.move(rect_move), m_image);
++    if (roi.empty()) {
++        return {};
++    }
++
++    RegionOCRer hp_analyzer(m_image, roi);
++    hp_analyzer.set_use_char_model(true);
++    hp_analyzer.set_use_raw(false);
++    if (const auto replace_task = Task.get<OcrTaskInfo>("NumberOcrReplace")) {
++        hp_analyzer.set_replace(replace_task->replace_map);
++    }
++
++    auto hp_opt = hp_analyzer.analyze();
++    if (!hp_opt || hp_opt->text.empty()) {
++        return {};
++    }
++
++    int hp_val = -1;
++    if (!utils::chars_to_number(hp_opt->text, hp_val) || hp_val < 0) {
++        Log.trace("hp convert failed, str:", hp_opt->text);
++        return {};
++    }
++
++    Log.trace("HP:", hp_val);
++    return { .value = hp_val, .status = MatchStatus::Success };
++}
++
++bool BattlefieldMatcher::hp_flag_analyze() const
++{
++    return hp_flag_match().found;
+ }
+ 
+ bool BattlefieldMatcher::kills_flag_analyze() const
+diff --git a/src/MaaCore/Vision/Battle/BattlefieldMatcher.h b/src/MaaCore/Vision/Battle/BattlefieldMatcher.h
+index 330473f..f6aa032 100644
+--- a/src/MaaCore/Vision/Battle/BattlefieldMatcher.h
++++ b/src/MaaCore/Vision/Battle/BattlefieldMatcher.h
+@@ -17,6 +17,7 @@ public:
+         // bool in_detail = false;
+         bool speed_button = false;
+         bool oper_cost = false;
++        bool hp = false;
+     };
+ 
+     enum MatchStatus
+@@ -39,10 +40,12 @@ public:
+         std::vector<battle::DeploymentOper> deployment;
+         MatchResult<std::pair<int, int>> kills; // kills / total_kills
+         MatchResult<int> costs;
++        MatchResult<int> hp;
+ 
+         // bool in_detail = false;
+         bool speed_button = false;
+         bool pause_button = false;
++        bool hp_leaked_icon = false;
+     };
+ 
+     using ResultOpt = std::optional<Result>;
+@@ -57,7 +60,17 @@ public:
+     ResultOpt analyze() const;
+ 
+ protected:
++    struct HpFlagResult
++    {
++        bool found = false;
++        bool leaked_icon = false;
++        Rect flag_rect;
++        Rect rect_move;
++    };
++
+     bool hp_flag_analyze() const;
++    HpFlagResult hp_flag_match() const;
++    MatchResult<int> hp_ocr_analyze(const Rect& flag_rect, const Rect& rect_move) const;
+     bool kills_flag_analyze() const;
+     bool pause_button_analyze() const;
+ 
+-- 
+2.56.1
+

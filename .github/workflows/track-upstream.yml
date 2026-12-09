@@ -1,0 +1,159 @@
+name: Track Upstream MaaAssistantArknights
+
+on:
+  schedule:
+    # Daily at 03:00 UTC (11:00 Asia/Shanghai)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Optional upstream MaaAssistantArknights tag to test (defaults to latest release)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patchset repo
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Resolve latest upstream release tag
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          current="$(tr -d '\r\n' < upstream-tag.txt)"
+          target="${{ inputs.target_tag }}"
+          if [ -z "$target" ]; then
+            target="$(gh api repos/MaaAssistantArknights/MaaAssistantArknights/releases/latest --jq .tag_name)"
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          if [ "$current" = "$target" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already pinned to latest upstream tag: $current"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream update available: $current -> $target"
+          fi
+
+      - name: Test patch application on new upstream tag
+        id: apply
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          target="${{ steps.upstream.outputs.target }}"
+          work_dir="$RUNNER_TEMP/maa-upstream"
+          rm -rf "$work_dir"
+          git clone --depth 1 --branch "$target" --single-branch \
+            https://github.com/MaaAssistantArknights/MaaAssistantArknights.git "$work_dir"
+
+          git -C "$work_dir" config user.name "maa-core-patches-bot"
+          git -C "$work_dir" config user.email "bot@users.noreply.github.com"
+
+          status="clean"
+          failed_patch=""
+          log_file="$RUNNER_TEMP/patch-apply.log"
+          : > "$log_file"
+
+          for patch in "$GITHUB_WORKSPACE"/patches/[0-9][0-9][0-9][0-9]-*.patch; do
+            name="$(basename "$patch")"
+            echo "=== Applying $name ===" | tee -a "$log_file"
+            if ! git -C "$work_dir" am --3way "$patch" >> "$log_file" 2>&1; then
+              status="conflict"
+              failed_patch="$name"
+              git -C "$work_dir" diff >> "$log_file" 2>&1 || true
+              git -C "$work_dir" am --abort >> "$log_file" 2>&1 || true
+              break
+            fi
+          done
+
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "failed_patch=$failed_patch" >> "$GITHUB_OUTPUT"
+
+          # Try to detect pinned MaaFramework version in upstream workflows/cmake
+          detected_fw="$(grep -RhoE 'MaaFramework[^0-9]*v[0-9]+\.[0-9]+\.[0-9]+' "$work_dir/.github" "$work_dir/tools" "$work_dir/CMakeLists.txt" 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+          echo "detected_fw=$detected_fw" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update PR when patches apply cleanly
+        if: steps.upstream.outputs.changed == 'true' && steps.apply.outputs.status == 'clean'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          target="${{ steps.upstream.outputs.target }}"
+          current="${{ steps.upstream.outputs.current }}"
+          detected_fw="${{ steps.apply.outputs.detected_fw }}"
+          branch="upstream/$target"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+
+          printf '%s\n' "$target" > upstream-tag.txt
+          fw_note="unchanged ($(tr -d '\r\n' < maaframework-tag.txt))"
+          if [ -n "$detected_fw" ] && [ "$detected_fw" != "$(tr -d '\r\n' < maaframework-tag.txt)" ]; then
+            printf '%s\n' "$detected_fw" > maaframework-tag.txt
+            fw_note="updated to \`$detected_fw\`"
+          fi
+
+          git add upstream-tag.txt maaframework-tag.txt
+          git commit -m "upstream: 跟踪 MaaAssistantArknights $target"
+          git push --force-with-lease origin "$branch"
+
+          existing="$(gh pr list --head "$branch" --base dev --state open --json number --jq '.[0].number // empty')"
+          body=$(cat <<EOF
+          Automated upstream sync check for \`MaaAssistantArknights\` \`$current\` -> \`$target\`.
+
+          - All numbered patches in \`patches/\` applied cleanly with \`git am --3way\`.
+          - \`maaframework-tag.txt\`: $fw_note
+          - After merging this PR into \`dev\`, opening a PR from \`dev\` to \`main\` will build and smoke-test the updated \`MaaCore.dll\`, and merging into \`main\` will automatically publish the new GitHub Release.
+          EOF
+          )
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --body "$body"
+          else
+            gh pr create --base dev --head "$branch" \
+              --title "upstream: 更新 MaaCore 基线至 $target" \
+              --body "$body"
+          fi
+
+      - name: Open or update Issue when patch conflicts occur
+        if: steps.upstream.outputs.changed == 'true' && steps.apply.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          target="${{ steps.upstream.outputs.target }}"
+          failed="${{ steps.apply.outputs.failed_patch }}"
+          title="upstream-sync: $target 补丁冲突 ($failed)"
+          snippet="$(tail -n 120 "$RUNNER_TEMP/patch-apply.log")"
+          body=$(cat <<EOF
+          Upstream \`MaaAssistantArknights\` released \`$target\`, and patch \`$failed\` failed to apply cleanly.
+
+          ### Suggested Refresh Steps
+          1. Run \`.\scripts\build-core.ps1 -UpstreamTag $target -CleanWork -PrepareOnly\`
+          2. Resolve \`$failed\` against \`work/maa/src/MaaCore/\` and re-export with \`.\scripts\create-patch.ps1\`
+          3. Update \`upstream-tag.txt\` to \`$target\` and push to \`dev\`
+
+          ### \`git am --3way\` Output (tail)
+          \`\`\`text
+          $snippet
+          \`\`\`
+          EOF
+          )
+          existing="$(gh issue list --state open --search "\"upstream-sync: $target\" in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

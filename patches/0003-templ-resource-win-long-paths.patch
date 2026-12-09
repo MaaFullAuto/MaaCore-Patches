@@ -1,0 +1,101 @@
+From 8837d83c32a84c0f7c70806cef022ddfa4e2d97c Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Fri, 4 Dec 2026 03:16:41 +0800
+Subject: [PATCH] config: support Windows extended-length paths in
+ TemplResource
+
+---
+ src/MaaCore/Config/TemplResource.cpp | 44 ++++++++++++++++++++++++----
+ 1 file changed, 39 insertions(+), 5 deletions(-)
+
+diff --git a/src/MaaCore/Config/TemplResource.cpp b/src/MaaCore/Config/TemplResource.cpp
+index 6e0cd8e..07dfadd 100644
+--- a/src/MaaCore/Config/TemplResource.cpp
++++ b/src/MaaCore/Config/TemplResource.cpp
+@@ -1,13 +1,46 @@
+ #include "TemplResource.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <filesystem>
++#include <string>
+ #include <string_view>
++#include <system_error>
+ 
+ #include "MaaUtils/ImageIo.h"
+ #include "MaaUtils/NoWarningCV.hpp"
+ #include "Utils/Logger.hpp"
+ 
++namespace
++{
++std::filesystem::path to_extended_length_path(const std::filesystem::path& path)
++{
++#ifdef _WIN32
++    if (path.empty()) {
++        return path;
++    }
++
++    std::error_code ec;
++    std::filesystem::path normalized = std::filesystem::absolute(path, ec);
++    if (ec) {
++        normalized = path;
++    }
++    normalized = normalized.lexically_normal().make_preferred();
++
++    const std::wstring native = normalized.native();
++    if (native.starts_with(L"\\\\?\\") || native.starts_with(L"\\\\.\\")) {
++        return normalized;
++    }
++    if (native.starts_with(L"\\\\")) {
++        return std::filesystem::path(L"\\\\?\\UNC\\" + native.substr(2));
++    }
++    return std::filesystem::path(L"\\\\?\\" + native);
++#else
++    return path;
++#endif
++}
++} // namespace
++
+ void asst::TemplResource::set_load_required(std::unordered_set<std::string> required) noexcept
+ {
+     m_load_required = std::move(required);
+@@ -18,9 +51,10 @@ bool asst::TemplResource::load(const std::filesystem::path& path)
+     LogTraceFunction;
+     Log.info("load", path.lexically_relative(UserDir.get()));
+ 
+-    std::vector<std::filesystem::path> search_paths = { path };
++    const std::filesystem::path scan_root = to_extended_length_path(path);
++    std::vector<std::filesystem::path> search_paths = { scan_root };
+ 
+-    for (const auto& entry : std::filesystem::recursive_directory_iterator(path)) {
++    for (const auto& entry : std::filesystem::recursive_directory_iterator(scan_root)) {
+         if (entry.is_directory()) {
+             search_paths.push_back(entry.path());
+             // Log.debug("TemplResource::load", "Loading directory:", entry.path());
+@@ -36,12 +70,12 @@ bool asst::TemplResource::load(const std::filesystem::path& path)
+     std::unordered_map<std::string, std::filesystem::path> relative_path_index;
+     for (const auto& dir : search_paths) {
+         std::error_code ec;
+-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
++        for (const auto& entry : std::filesystem::directory_iterator(to_extended_length_path(dir), ec)) {
+             if (ec || !entry.is_regular_file(ec)) {
+                 continue;
+             }
+             // 存储相对于根路径的相对路径
+-            auto rel_path_str = entry.path().lexically_relative(path).string();
++            auto rel_path_str = entry.path().lexically_relative(scan_root).string();
+             std::replace(rel_path_str.begin(), rel_path_str.end(), '\\', '/');
+             relative_path_index.emplace(rel_path_str, entry.path());
+         }
+@@ -133,7 +167,7 @@ const cv::Mat& asst::TemplResource::get_templ(const std::string& name)
+ #endif
+         }
+ 
+-        cv::Mat templ = MAA_NS::imread(path_iter->second);
++        cv::Mat templ = MAA_NS::imread(to_extended_length_path(path_iter->second));
+         if (templ.empty()) {
+             LogError << __FUNCTION__ << "failed to load templ" << name << "path:" << path_iter->second;
+ #ifdef ASST_DEBUG
+-- 
+2.56.1
+
