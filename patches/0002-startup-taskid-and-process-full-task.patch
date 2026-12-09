@@ -1,0 +1,156 @@
+From 9f8c3d8f5a542d5834b4452972a7fee68c1783fa Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Fri, 4 Dec 2026 03:16:13 +0800
+Subject: [PATCH] task: propagate StartUpTask taskid, emit StartUpStage, and
+ expose full_task
+
+---
+ src/MaaCore/Task/Interface/StartUpTask.cpp | 50 ++++++++++++++++++++++
+ src/MaaCore/Task/Interface/StartUpTask.h   |  1 +
+ src/MaaCore/Task/ProcessTask.cpp           |  3 ++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/src/MaaCore/Task/Interface/StartUpTask.cpp b/src/MaaCore/Task/Interface/StartUpTask.cpp
+index 71bb25c..3427afe 100644
+--- a/src/MaaCore/Task/Interface/StartUpTask.cpp
++++ b/src/MaaCore/Task/Interface/StartUpTask.cpp
+@@ -1,5 +1,6 @@
+ #include "StartUpTask.h"
+ 
++#include <string_view>
+ #include <utility>
+ 
+ #include "Config/GeneralConfig.h"
+@@ -27,6 +28,21 @@ asst::StartUpTask::StartUpTask(const AsstCallback& callback, Assistant* inst) :
+     m_account_switch_task_ptr->set_retry_times(0);
+ }
+ 
++asst::AbstractTask& asst::StartUpTask::set_task_id(int task_id) noexcept
++{
++    InterfaceTask::set_task_id(task_id);
++    if (m_start_game_task_ptr) {
++        m_start_game_task_ptr->set_task_id(task_id);
++    }
++    if (m_start_up_task_ptr) {
++        m_start_up_task_ptr->set_task_id(task_id);
++    }
++    if (m_account_switch_task_ptr) {
++        m_account_switch_task_ptr->set_task_id(task_id);
++    }
++    return *this;
++}
++
+ bool asst::StartUpTask::run()
+ {
+     LogTraceFunction;
+@@ -36,6 +52,31 @@ bool asst::StartUpTask::run()
+         return true;
+     }
+ 
++    if (m_start_game_task_ptr) {
++        m_start_game_task_ptr->set_task_id(m_task_id);
++    }
++    if (m_start_up_task_ptr) {
++        m_start_up_task_ptr->set_task_id(m_task_id);
++    }
++    if (m_account_switch_task_ptr) {
++        m_account_switch_task_ptr->set_task_id(m_task_id);
++    }
++
++    const auto emit_stage = [this](std::string_view stage, int attempt = 0, int max_attempts = 0) {
++        json::value info = basic_info_with_what("StartUpStage");
++        info["details"]["stage"] = std::string(stage);
++        if (attempt > 0) {
++            info["details"]["attempt"] = attempt;
++        }
++        if (max_attempts > 0) {
++            info["details"]["max_attempts"] = max_attempts;
++        }
++        callback(AsstMsg::SubTaskExtraInfo, info);
++    };
++
++    if (m_start_game) {
++        emit_stage("start_game");
++    }
+     if (!m_start_game_task_ptr->run()) {
+         return false;
+     }
+@@ -44,7 +85,11 @@ bool asst::StartUpTask::run()
+         return false;
+     }
+ 
++    if (m_account_switch_task_ptr->get_enable()) {
++        emit_stage("account_switch");
++    }
+     if (m_account_switch_task_ptr->run()) {
++        emit_stage("login_navigation");
+         if (!m_start_up_task_ptr->run()) {
+             return false;
+         }
+@@ -59,18 +104,23 @@ bool asst::StartUpTask::run()
+     Log.warn(__FUNCTION__, "| Login failed, entering game-restart loop");
+     for (int attempts = 0; attempts < MaxRestartAttempts && !need_exit(); ++attempts) {
+         Log.info(__FUNCTION__, "| Restarting game client (attempt", attempts + 1, "/", MaxRestartAttempts, ")");
++        emit_stage("restart_game", attempts + 1, MaxRestartAttempts);
+         if (!m_start_game_task_ptr->restart_game()) {
+             Log.warn(__FUNCTION__, "| restart_game failed, retrying");
+             sleep(3000);
+             continue;
+         }
+ 
++        if (m_account_switch_task_ptr->get_enable()) {
++            emit_stage("account_switch", attempts + 1, MaxRestartAttempts);
++        }
+         if (!m_account_switch_task_ptr->run()) {
+             Log.warn(__FUNCTION__, "| Account switch failed after restart, retrying game restart");
+             continue;
+         }
+ 
+         Log.info(__FUNCTION__, "| Game restarted, retrying login navigation");
++        emit_stage("login_navigation", attempts + 1, MaxRestartAttempts);
+         if (m_start_up_task_ptr->run()) {
+             return true;
+         }
+diff --git a/src/MaaCore/Task/Interface/StartUpTask.h b/src/MaaCore/Task/Interface/StartUpTask.h
+index 8222d55..6f6aac2 100644
+--- a/src/MaaCore/Task/Interface/StartUpTask.h
++++ b/src/MaaCore/Task/Interface/StartUpTask.h
+@@ -17,6 +17,7 @@ public:
+ 
+     virtual bool run() override;
+     bool set_params(const json::value& params) override;
++    virtual AbstractTask& set_task_id(int task_id) noexcept override;
+ 
+ private:
+     std::shared_ptr<StartGameTaskPlugin> m_start_game_task_ptr = nullptr;
+diff --git a/src/MaaCore/Task/ProcessTask.cpp b/src/MaaCore/Task/ProcessTask.cpp
+index 7560b2f..c62af53 100644
+--- a/src/MaaCore/Task/ProcessTask.cpp
++++ b/src/MaaCore/Task/ProcessTask.cpp
+@@ -363,6 +363,7 @@ ProcessTask::NodeStatus ProcessTask::run_task(const HitDetail& hits)
+         info["what"] = "ExceededLimit";
+         info["details"] = json::object {
+             { "task", task_name },
++            { "full_task", task_name },
+             { "exec_times", exec_times },
+             { "max_times", max_times },
+         };
+@@ -375,6 +376,7 @@ ProcessTask::NodeStatus ProcessTask::run_task(const HitDetail& hits)
+ 
+     info["details"] = json::object {
+         { "task", task_name },
++        { "full_task", task_name },
+         { "exec_times", exec_times },
+         { "max_times", max_times },
+         { "action", enum_to_string(task->action) },
+@@ -440,6 +442,7 @@ ProcessTask::NodeStatus ProcessTask::run_task(const HitDetail& hits)
+         info["what"] = "ExceededLimit";
+         info["details"] = json::object {
+             { "task", task_name },
++            { "full_task", task_name },
+             { "exec_times", exec_times },
+             { "max_times", max_times },
+         };
+-- 
+2.56.1
+

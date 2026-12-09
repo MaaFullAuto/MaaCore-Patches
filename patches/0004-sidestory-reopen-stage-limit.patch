@@ -1,0 +1,65 @@
+From 3b97f6a154440ea8119ae33e8ae78f575cadeece Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Fri, 4 Dec 2026 03:17:07 +0800
+Subject: [PATCH] fight: raise SideStoryReopenTask stage limit and format
+ two-digit codes
+
+---
+ src/MaaCore/Task/Fight/SideStoryReopenTask.cpp | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/MaaCore/Task/Fight/SideStoryReopenTask.cpp b/src/MaaCore/Task/Fight/SideStoryReopenTask.cpp
+index eb73214..eae6eff 100644
+--- a/src/MaaCore/Task/Fight/SideStoryReopenTask.cpp
++++ b/src/MaaCore/Task/Fight/SideStoryReopenTask.cpp
+@@ -9,6 +9,11 @@
+ #include "Task/StageNavigationHelper.h"
+ #include "Utils/Logger.hpp"
+ 
++namespace
++{
++constexpr int MaxSideStoryStages = 20;
++} // namespace
++
+ void asst::SideStoryReopenTask::set_sidestory_name(std::string sidestory_name)
+ {
+     std::string upper_prefix = std::move(sidestory_name);
+@@ -90,7 +95,7 @@ bool asst::SideStoryReopenTask::_run()
+     }*/
+ 
+     // 选择关卡并依次配置Task信息
+-    for (int stage_index = 1; stage_index < 10; stage_index++) {
++    for (int stage_index = 1; stage_index <= MaxSideStoryStages; stage_index++) {
+         if (need_exit()) {
+             return false;
+         }
+@@ -99,7 +104,7 @@ bool asst::SideStoryReopenTask::_run()
+         if (!select_stage(stage_index)) {
+             if (stage_index == 1) {
+                 json::value battle_info = basic_info_with_what("StageQueueStageNotFound");
+-                battle_info["details"]["stage_code"] = m_sidestory_name + "-" + (char)(stage_index + '0');
++                battle_info["details"]["stage_code"] = m_sidestory_name + "-" + std::to_string(stage_index);
+ 
+                 callback(AsstMsg::SubTaskExtraInfo, battle_info);
+                 return false;
+@@ -112,7 +117,7 @@ bool asst::SideStoryReopenTask::_run()
+         // 检查 / 激活代理，代不了就下一关
+         if (!activate_prts()) {
+             json::value battle_info = basic_info_with_what("StageQueueUnableToAgent");
+-            battle_info["details"]["stage_code"] = m_sidestory_name + "-" + (char)(stage_index + '0');
++            battle_info["details"]["stage_code"] = m_sidestory_name + "-" + std::to_string(stage_index);
+             callback(AsstMsg::SubTaskExtraInfo, battle_info);
+             continue;
+         }
+@@ -145,7 +150,7 @@ bool asst::SideStoryReopenTask::_run()
+ bool asst::SideStoryReopenTask::at_normal_page()
+ {
+     std::vector<std::string> stage_name;
+-    for (int stage_index = 1; stage_index < 10; stage_index++) {
++    for (int stage_index = 1; stage_index <= MaxSideStoryStages; stage_index++) {
+         stage_name.emplace_back(m_sidestory_name + "-" + std::to_string(stage_index));
+     }
+     Task.get<OcrTaskInfo>(m_sidestory_name + "@ClickStageName")->text = stage_name;
+-- 
+2.56.1
+

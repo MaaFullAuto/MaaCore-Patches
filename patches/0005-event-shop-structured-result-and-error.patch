@@ -1,0 +1,407 @@
+From b09a1a4ee113faf3e04f005e2bdd07a663fdd96a Mon Sep 17 00:00:00 2001
+From: nemowang <nemowang@outlook.com>
+Date: Fri, 4 Dec 2026 03:18:13 +0800
+Subject: [PATCH] =?UTF-8?q?MaaCore:=20=E4=B8=BA=E6=B4=BB=E5=8A=A8=E5=95=86?=
+ =?UTF-8?q?=E5=BA=97=E6=8F=92=E4=BB=B6=E5=A2=9E=E5=8A=A0=E7=BB=93=E6=9E=84?=
+ =?UTF-8?q?=E5=8C=96=E7=BB=93=E6=9E=9C=E5=9B=9E=E8=B0=83=E4=B8=8E=E5=A4=B1?=
+ =?UTF-8?q?=E8=B4=A5=E4=BC=A0=E6=92=AD?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ src/MaaCore/Task/Interface/CustomTask.cpp     |  38 +++---
+ .../Task/MiniGame/EventShopTaskPlugin.cpp     | 123 +++++++++++++++---
+ .../Task/MiniGame/EventShopTaskPlugin.h       |   9 +-
+ src/MaaCore/Task/ProcessTask.cpp              |  12 ++
+ src/MaaCore/Task/ProcessTask.h                |   4 +
+ 5 files changed, 146 insertions(+), 40 deletions(-)
+
+diff --git a/src/MaaCore/Task/Interface/CustomTask.cpp b/src/MaaCore/Task/Interface/CustomTask.cpp
+index 2e1b56b..6664ed7 100644
+--- a/src/MaaCore/Task/Interface/CustomTask.cpp
++++ b/src/MaaCore/Task/Interface/CustomTask.cpp
+@@ -110,36 +110,32 @@ bool asst::CustomTask::parse_and_register_event_shop(const std::string& task_nam
+         return false;
+     }
+ 
+-    auto params_opt = params.find<json::object>("params");
+-    if (!params_opt) {
+-        return false;
+-    }
+-    auto event_shop_opt = params_opt->find<json::object>("event_shop");
+-    if (!event_shop_opt) {
+-        return false;
+-    }
+     std::vector<std::string> blacklist;
+-    if (auto blacklist_opt = event_shop_opt->find<json::array>("blacklist")) {
+-        for (const auto& item : *blacklist_opt) {
+-            if (!item.is_string()) {
+-                LogError << "set_params failed, event shop blacklist item is not string";
+-                return false;
+-            }
+-            if (std::string name = item.as_string(); !name.empty()) {
+-                blacklist.emplace_back(std::move(name));
++    if (auto params_opt = params.find<json::object>("params")) {
++        if (auto event_shop_opt = params_opt->find<json::object>("event_shop")) {
++            if (auto blacklist_opt = event_shop_opt->find<json::array>("blacklist")) {
++                for (const auto& item : *blacklist_opt) {
++                    if (!item.is_string()) {
++                        LogError << "set_params failed, event shop blacklist item is not string";
++                        return false;
++                    }
++                    if (std::string name = item.as_string(); !name.empty()) {
++                        blacklist.emplace_back(std::move(name));
++                    }
++                }
+             }
+         }
+     }
+ 
+-    if (blacklist.empty()) {
+-        return false;
+-    }
+-
+     if (!m_custom_task_ptr->override_next("SS@Store@Begin", {})) {
+         LogError << "Failed to override EventShop entry task";
+         return false;
+     }
+-    auto plugin_ptr = m_custom_task_ptr->register_plugin<EventShopTaskPlugin>();
++    auto plugin_ptr = m_custom_task_ptr->find_plugin<EventShopTaskPlugin>();
++    if (!plugin_ptr) {
++        plugin_ptr = m_custom_task_ptr->register_plugin<EventShopTaskPlugin>();
++    }
++    plugin_ptr->set_retry_times(0);
+     plugin_ptr->set_blacklist(std::move(blacklist));
+     return true;
+ }
+diff --git a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp
+index 9727dfc..c940382 100644
+--- a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp
++++ b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp
+@@ -1,6 +1,7 @@
+ #include "EventShopTaskPlugin.h"
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ #include "Config/Miscellaneous/OcrConfig.h"
+ #include "Config/TaskData.h"
+@@ -10,6 +11,14 @@
+ #include "Vision/MultiMatcher.h"
+ #include "Vision/OCRer.h"
+ 
++bool asst::EventShopTaskPlugin::run()
++{
++    m_purchased_count = 0;
++    m_result_reason.clear();
++    m_error_detail.clear();
++    return AbstractTaskPlugin::run();
++}
++
+ bool asst::EventShopTaskPlugin::verify(AsstMsg msg, const json::value& details) const
+ {
+     if (msg != AsstMsg::SubTaskStart || details.get("subtask", std::string()) != "ProcessTask") {
+@@ -19,6 +28,20 @@ bool asst::EventShopTaskPlugin::verify(AsstMsg msg, const json::value& details)
+     return details.get("details", "task", std::string()) == "SS@Store@Begin";
+ }
+ 
++json::value asst::EventShopTaskPlugin::basic_info() const
++{
++    json::value info = AbstractTaskPlugin::basic_info();
++    if (!m_result_reason.empty()) {
++        auto& details = info["details"];
++        details["reason"] = m_result_reason;
++        details["purchased_count"] = m_purchased_count;
++        if (!m_error_detail.empty()) {
++            details["error"] = m_error_detail;
++        }
++    }
++    return info;
++}
++
+ void asst::EventShopTaskPlugin::set_blacklist(std::vector<std::string> blacklist)
+ {
+     m_blacklist = std::move(blacklist);
+@@ -28,45 +51,88 @@ bool asst::EventShopTaskPlugin::_run()
+ {
+     LogTraceFunction;
+ 
+-    if (m_blacklist.empty()) {
++    m_purchased_count = 0;
++    m_result_reason.clear();
++    m_error_detail.clear();
++
++    auto finish_success = [this](std::string reason) -> bool {
++        if (need_exit()) {
++            return false;
++        }
++        report_result(std::move(reason));
+         return true;
+-    }
++    };
++
++    auto finish_failure = [this](std::string error_detail) -> bool {
++        if (need_exit()) {
++            return false;
++        }
++        report_result("failed", std::move(error_detail));
++        if (auto* process_task = dynamic_cast<ProcessTask*>(m_task_ptr)) {
++            process_task->mark_failed();
++        }
++        return false;
++    };
+ 
+     int swipe_times = 0;
+-    int purchase_times = 0;
++    int attempts = 0;
+     while (!need_exit()) {
+         const cv::Mat image = ctrler()->get_image();
++        if (need_exit()) {
++            return false;
++        }
++
+         if (auto commodity = select_commodity(image)) {
+-            if (purchase_times >= MaxPurchaseTimes) {
+-                LogError << "Event shop purchase count exceeded the safety limit:" << MaxPurchaseTimes;
++            if (need_exit()) {
+                 return false;
+             }
++            if (attempts >= MaxPurchaseTimes) {
++                LogError << "Event shop purchase attempts exceeded the safety limit:" << MaxPurchaseTimes;
++                return finish_failure("max_purchase_exceeded");
++            }
+ 
+-            ++purchase_times;
++            ++attempts;
+             LogInfo << "Event shop clicking commodity:" << commodity->rect;
+             ctrler()->click(commodity->rect);
+             if (const auto click_task = Task.get("SS@Store@ClickItem")) {
+-                sleep(click_task->post_delay);
++                if (!sleep(click_task->post_delay)) {
++                    return false;
++                }
+             }
+ 
+-            switch (purchase_selected_commodity()) {
++            const PurchaseResult result = purchase_selected_commodity();
++            if (need_exit()) {
++                return false;
++            }
++
++            switch (result) {
+             case PurchaseResult::Continue:
++                ++m_purchased_count;
+                 continue;
+-            case PurchaseResult::Finished:
+-                return true;
++            case PurchaseResult::UnlimitedReached:
++                return finish_success("unlimited_reached");
++            case PurchaseResult::Underfunded:
++                return finish_success("underfunded");
+             case PurchaseResult::Failed:
+             default:
+-                return false;
++                return finish_failure("purchase_failed");
+             }
+         }
+ 
++        if (need_exit()) {
++            return false;
++        }
++
+         if (swipe_times >= MaxSwipeTimes) {
+-            LogInfo << "Event shop reached the end after skipping blacklisted commodities";
+-            return true;
++            LogInfo << "Event shop reached the end of available commodities";
++            return finish_success("completed");
+         }
+         if (!swipe_store()) {
++            if (need_exit()) {
++                return false;
++            }
+             LogError << "Event shop failed to swipe";
+-            return false;
++            return finish_failure("swipe_failed");
+         }
+         ++swipe_times;
+     }
+@@ -85,11 +151,17 @@ std::optional<asst::MatchRect> asst::EventShopTaskPlugin::select_commodity(const
+     MultiMatcher matcher(image);
+     matcher.set_task_info(click_task);
+     auto results = matcher.analyze();
+-    if (!results) {
++    if (!results || results->empty()) {
+         return std::nullopt;
+     }
+ 
+     sort_by_horizontal_(*results);
++    if (m_blacklist.empty()) {
++        const auto& commodity = results->front();
++        LogInfo << "Event shop selected commodity without blacklist, button:" << commodity.rect;
++        return commodity;
++    }
++
+     for (const auto& commodity : *results) {
+         auto commodity_name = recognize_commodity_name(image, commodity.rect);
+         if (!commodity_name) {
+@@ -150,6 +222,7 @@ bool asst::EventShopTaskPlugin::is_blacklisted(std::string_view commodity_name)
+ asst::EventShopTaskPlugin::PurchaseResult asst::EventShopTaskPlugin::purchase_selected_commodity() const
+ {
+     ProcessTask purchase_task(*this, { "SS@Store@PurchaseSelected" });
++    purchase_task.set_retry_times(RetryTimesDefault);
+     if (!purchase_task.override_next("SS@Store@CheckUnlimited", {}) ||
+         !purchase_task.override_next("SS@Store@PurchasedConfirm", {}) ||
+         !purchase_task.override_next("SS@Store@RecruitSkipped", {}) ||
+@@ -158,18 +231,23 @@ asst::EventShopTaskPlugin::PurchaseResult asst::EventShopTaskPlugin::purchase_se
+         return PurchaseResult::Failed;
+     }
+     if (!purchase_task.run()) {
+-        LogError << "Event shop purchase flow failed";
++        if (!need_exit()) {
++            LogError << "Event shop purchase flow failed";
++        }
++        return PurchaseResult::Failed;
++    }
++    if (need_exit()) {
+         return PurchaseResult::Failed;
+     }
+ 
+     const std::string& last_task = purchase_task.get_last_task_name();
+     if (last_task == "SS@Store@CheckUnlimited") {
+         LogInfo << "Event shop reached an unlimited commodity";
+-        return PurchaseResult::Finished;
++        return PurchaseResult::UnlimitedReached;
+     }
+     if (last_task == "SS@Store@UnderfundedOCR" || last_task == "SS@Store@Underfunded" || last_task == "Stop") {
+         LogInfo << "Event shop currency is insufficient";
+-        return PurchaseResult::Finished;
++        return PurchaseResult::Underfunded;
+     }
+     if (last_task == "SS@Store@PurchasedConfirm" || last_task == "SS@Store@RecruitSkipped") {
+         return PurchaseResult::Continue;
+@@ -187,3 +265,12 @@ bool asst::EventShopTaskPlugin::swipe_store() const
+     }
+     return swipe_task.set_retry_times(0).run();
+ }
++
++void asst::EventShopTaskPlugin::report_result(std::string reason, std::string error_detail)
++{
++    m_result_reason = std::move(reason);
++    m_error_detail = std::move(error_detail);
++
++    json::value info = basic_info_with_what("EventShopResult");
++    callback(AsstMsg::SubTaskExtraInfo, info);
++}
+diff --git a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h
+index 9fd2ac6..0c81c11 100644
+--- a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h
++++ b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h
+@@ -17,7 +17,9 @@ public:
+     using AbstractTaskPlugin::AbstractTaskPlugin;
+     virtual ~EventShopTaskPlugin() override = default;
+ 
++    virtual bool run() override;
+     virtual bool verify(AsstMsg msg, const json::value& details) const override;
++    virtual json::value basic_info() const override;
+ 
+     void set_blacklist(std::vector<std::string> blacklist);
+ 
+@@ -28,7 +30,8 @@ private:
+     enum class PurchaseResult
+     {
+         Continue,
+-        Finished,
++        UnlimitedReached,
++        Underfunded,
+         Failed,
+     };
+ 
+@@ -37,8 +40,12 @@ private:
+     bool is_blacklisted(std::string_view commodity_name) const;
+     PurchaseResult purchase_selected_commodity() const;
+     bool swipe_store() const;
++    void report_result(std::string reason, std::string error_detail = {});
+ 
+     std::vector<std::string> m_blacklist;
++    int m_purchased_count = 0;
++    std::string m_result_reason;
++    std::string m_error_detail;
+ 
+     inline static constexpr int MaxSwipeTimes = 10;
+     inline static constexpr int MaxPurchaseTimes = 100;
+diff --git a/src/MaaCore/Task/ProcessTask.cpp b/src/MaaCore/Task/ProcessTask.cpp
+index 7560b2f..2a18b7e 100644
+--- a/src/MaaCore/Task/ProcessTask.cpp
++++ b/src/MaaCore/Task/ProcessTask.cpp
+@@ -150,6 +150,8 @@ bool ProcessTask::run()
+ {
+     LogTraceFunction;
+ 
++    m_plugin_failed = false;
++
+     if (!m_enable) {
+         Log.info("task disabled, pass", basic_info().to_string());
+         return true;
+@@ -213,6 +215,8 @@ bool ProcessTask::run()
+         case NodeStatus::InternalError:
+             callback(AsstMsg::SubTaskError, basic_info());
+             return false;
++        case NodeStatus::PluginFailed:
++            return false;
+         default:
+             Log.error(__FUNCTION__, "| Unknown status", static_cast<int>(status));
+             return false;
+@@ -383,6 +387,10 @@ ProcessTask::NodeStatus ProcessTask::run_task(const HitDetail& hits)
+     };
+ 
+     callback(AsstMsg::SubTaskStart, info);
++    if (m_plugin_failed) {
++        Log.error("plugin marked task failed after SubTaskStart callback", basic_info().to_string());
++        return NodeStatus::PluginFailed;
++    }
+     // 允许插件停用ProcessTask
+     if (!m_enable) {
+         Log.info("task disabled after SubTaskStart callback, pass", basic_info().to_string());
+@@ -430,6 +438,10 @@ ProcessTask::NodeStatus ProcessTask::run_task(const HitDetail& hits)
+     }
+ 
+     callback(AsstMsg::SubTaskCompleted, info);
++    if (m_plugin_failed) {
++        Log.error("plugin marked task failed after SubTaskCompleted callback", basic_info().to_string());
++        return NodeStatus::PluginFailed;
++    }
+     // 允许插件停用ProcessTask
+     if (!m_enable) {
+         Log.info("task disabled after SubTaskCompleted callback, pass", basic_info().to_string());
+diff --git a/src/MaaCore/Task/ProcessTask.h b/src/MaaCore/Task/ProcessTask.h
+index 48d6a3a..b666565 100644
+--- a/src/MaaCore/Task/ProcessTask.h
++++ b/src/MaaCore/Task/ProcessTask.h
+@@ -47,6 +47,8 @@ public:
+ 
+     const auto& get_last_hit() const noexcept { return m_last_hit_detail; }
+ 
++    void mark_failed() noexcept { m_plugin_failed = true; }
++
+ protected:
+     enum class NodeStatus
+     {
+@@ -55,6 +57,7 @@ protected:
+         Runout,      // 执行次数达到上限，对应 exceeded_next
+         Interrupted,
+         InternalError,
++        PluginFailed,
+     };
+ 
+     struct HitDetail
+@@ -101,5 +104,6 @@ protected:
+     cv::Mat m_reusable;
+     std::shared_ptr<HitDetail> m_last_hit_detail = nullptr;
+     std::unordered_map<std::string, TaskList> m_next_override;
++    bool m_plugin_failed = false;
+ };
+ }
+-- 
+2.56.1
+

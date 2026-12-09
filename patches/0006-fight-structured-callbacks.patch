@@ -1,0 +1,675 @@
+From b57a3246635cdbc542f5c6a2797e3070d17ff083 Mon Sep 17 00:00:00 2001
+From: nemowang <nemowang@outlook.com>
+Date: Fri, 4 Dec 2026 03:22:20 +0800
+Subject: [PATCH] =?UTF-8?q?fight:=20=E6=B7=BB=E5=8A=A0=E6=88=98=E6=96=97?=
+ =?UTF-8?q?=E7=BB=93=E6=9E=84=E5=8C=96=E5=9B=9E=E8=B0=83=E4=B8=8E=E4=B8=80?=
+ =?UTF-8?q?=E6=98=9F/=E7=A3=A8=E9=9A=BE=E8=AF=86=E5=88=AB?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- StageDropsImageAnalyzer 支持从二星模板内存合成一星模板识别，新增 is_adverse() 并公开 analyze_stars()
+- StageDrops 回调补充 cur_times 回退填充（不影响分析器内部 m_times 及企鹅/一图流上报）
+- MedicineCounterTaskPlugin 在 StoneConfirm 完成后发送 UseStone 结构化回调
+- FightTimesTaskPlugin 与 FightTask/StageDropsTaskPlugin 协作，在所有终止路径发送单次 FightStopped 结构化回调
+---
+ .../Task/Fight/FightTimesTaskPlugin.cpp       | 132 +++++++++++++++++-
+ src/MaaCore/Task/Fight/FightTimesTaskPlugin.h |  29 ++++
+ .../Task/Fight/MedicineCounterTaskPlugin.cpp  |  28 +++-
+ .../Task/Fight/MedicineCounterTaskPlugin.h    |   7 +
+ .../Task/Fight/StageDropsTaskPlugin.cpp       |  32 ++++-
+ src/MaaCore/Task/Fight/StageDropsTaskPlugin.h |   2 +-
+ src/MaaCore/Task/Interface/FightTask.cpp      |  18 +++
+ src/MaaCore/Task/Interface/FightTask.h        |   3 +
+ .../Miscellaneous/StageDropsImageAnalyzer.cpp |  45 +++++-
+ .../Miscellaneous/StageDropsImageAnalyzer.h   |   4 +-
+ 10 files changed, 286 insertions(+), 14 deletions(-)
+
+diff --git a/src/MaaCore/Task/Fight/FightTimesTaskPlugin.cpp b/src/MaaCore/Task/Fight/FightTimesTaskPlugin.cpp
+index 8a6bf53..0839d2d 100644
+--- a/src/MaaCore/Task/Fight/FightTimesTaskPlugin.cpp
++++ b/src/MaaCore/Task/Fight/FightTimesTaskPlugin.cpp
+@@ -11,8 +11,54 @@
+ #include "Vision/MultiMatcher.h"
+ #include "Vision/RegionOCRer.h"
+ 
++void asst::FightTimesTaskPlugin::set_stop_reason(std::string reason)
++{
++    if (m_pending_stop_reason.empty() && !reason.empty()) {
++        m_pending_stop_reason = std::move(reason);
++    }
++}
++
++void asst::FightTimesTaskPlugin::emit_pending_stop_reason()
++{
++    if (!m_pending_stop_reason.empty()) {
++        emit_fight_stopped(m_pending_stop_reason);
++    }
++}
++
++void asst::FightTimesTaskPlugin::emit_fight_stopped(std::string_view reason)
++{
++    if (m_stopped_emitted) {
++        return;
++    }
++    m_stopped_emitted = true;
++
++    json::value info = basic_info_with_what("FightStopped");
++    info["details"]["reason"] = std::string(reason);
++    info["details"]["times_finished"] = m_fight_times;
++    if (m_last_current_sanity >= 0) {
++        info["details"]["current_sanity"] = m_last_current_sanity;
++    }
++    if (m_last_sanity_cost >= 0) {
++        info["details"]["sanity_cost"] = m_last_sanity_cost;
++    }
++    Log.info(__FUNCTION__, "reason:", reason, "times_finished:", m_fight_times);
++    callback(AsstMsg::SubTaskExtraInfo, info);
++}
++
++std::string_view asst::FightTimesTaskPlugin::resolve_stop_reason() const noexcept
++{
++    if (!m_pending_stop_reason.empty()) {
++        return m_pending_stop_reason;
++    }
++    if (m_fight_times >= m_fight_times_max) {
++        return "times_reached";
++    }
++    return "exceeded_limit";
++}
++
+ bool asst::FightTimesTaskPlugin::verify(AsstMsg msg, const json::value& details) const
+ {
++    m_run_mode = RunMode::None;
+     if (msg != AsstMsg::SubTaskStart || details.get("subtask", std::string()) != "ProcessTask") {
+         return false;
+     }
+@@ -27,15 +73,55 @@ bool asst::FightTimesTaskPlugin::verify(AsstMsg msg, const json::value& details)
+     else if (task.ends_with("CloseStonePage")) {
+         m_is_medicine_exhausted = true;
+     }
++    else if (task.ends_with("CloseStonePageExceeded")) {
++        if (!m_stopped_emitted) {
++            m_run_mode = RunMode::EmitStoppedOnly;
++            m_immediate_stop_reason = "insufficient_sanity";
++            return true;
++        }
++    }
++    else if (task.ends_with("FightMissionFailedAndStop")) {
++        if (!m_stopped_emitted) {
++            m_run_mode = RunMode::EmitStoppedOnly;
++            m_immediate_stop_reason = "defeat";
++            return true;
++        }
++    }
++    else if (task.ends_with("OfflineConfirm") || task.ends_with("OfflineConfirmAfterBattle")) {
++        if (!m_stopped_emitted) {
++            m_run_mode = RunMode::EmitStoppedOnly;
++            m_immediate_stop_reason = "offline";
++            return true;
++        }
++    }
+     else if (task.ends_with("EndOfAction") || task.ends_with("EndOfActionAnnihilation")) {
+         m_fight_times += m_series_current;
+     }
+     else if (task.ends_with("StartButton1")) {
++        m_run_mode = RunMode::StartButton1;
+         return true;
+     }
+-    else if (task.ends_with("Stop") && details.get("pre_task", "").ends_with("StartButton1")) {
+-        // 次数达限, 由其他插件触发
+-        return true;
++    else if (task.ends_with("Stop")) {
++        const std::string pre_task = details.get("pre_task", "");
++        if (pre_task.ends_with("StartButton1")) {
++            // 次数达限, 由其他插件触发
++            m_run_mode = RunMode::StopAfterStartButton1;
++            return true;
++        }
++        if (!m_stopped_emitted) {
++            if (!m_pending_stop_reason.empty()) {
++                m_run_mode = RunMode::EmitStoppedOnly;
++                m_immediate_stop_reason = m_pending_stop_reason;
++                return true;
++            }
++            if (pre_task.ends_with("ClickCorner") || pre_task.ends_with("ClickCornerAfterPRTS") ||
++                pre_task.ends_with("StageSNReturnFlag")) {
++                m_run_mode = RunMode::EmitStoppedOnly;
++                m_immediate_stop_reason =
++                    (m_fight_times >= m_fight_times_max) ? "times_reached" : "exceeded_limit";
++                return true;
++            }
++        }
+     }
+     return false;
+ }
+@@ -43,6 +129,11 @@ bool asst::FightTimesTaskPlugin::verify(AsstMsg msg, const json::value& details)
+ bool asst::FightTimesTaskPlugin::_run()
+ {
+     LogTraceFunction;
++    if (m_run_mode == RunMode::EmitStoppedOnly) {
++        emit_fight_stopped(m_immediate_stop_reason);
++        return true;
++    }
++
+     json::value sanity_info = basic_info_with_what("SanityBeforeStage");
+     json::value fight = basic_info_with_what("FightTimes");
+     sanity_info["details"]["report_time"] = MAA_NS::format_now();
+@@ -53,8 +144,12 @@ bool asst::FightTimesTaskPlugin::_run()
+         Log.error(__FUNCTION__, "unable to analyze sanity");
+         callback(AsstMsg::SubTaskExtraInfo, sanity_info);
+         callback(AsstMsg::SubTaskExtraInfo, fight);
++        if (m_run_mode == RunMode::StopAfterStartButton1 && m_cur_retry >= m_retry_times) {
++            emit_fight_stopped(resolve_stop_reason());
++        }
+         return false;
+     }
++    m_last_current_sanity = sanity->current;
+     sanity_info["details"]["current_sanity"] = sanity->current;
+     sanity_info["details"]["max_sanity"] = sanity->max;
+     callback(AsstMsg::SubTaskExtraInfo, sanity_info);
+@@ -65,11 +160,33 @@ bool asst::FightTimesTaskPlugin::_run()
+         Log.info(__FUNCTION__, "fight times reached max");
+         fight["details"]["finished"] = true;
+         callback(AsstMsg::SubTaskExtraInfo, fight);
++        emit_fight_stopped(
++            m_pending_stop_reason.empty() ? std::string_view("times_reached")
++                                          : std::string_view(m_pending_stop_reason));
+         return true;
+     }
+ 
+     auto sanity_cost = analyze_sanity_cost(image);
+     auto series = analyze_stage_series(image);
++    if (sanity_cost.value_or(-1) >= 0) {
++        m_last_sanity_cost = *sanity_cost;
++    }
++
++    if (m_run_mode == RunMode::StopAfterStartButton1) {
++        if (sanity_cost.value_or(-1) >= 0) {
++            fight["details"]["sanity_cost"] = *sanity_cost;
++        }
++        if (!series) {
++            fight["details"]["series"] = 1;
++        }
++        else if (*series >= 1 && *series <= 10) {
++            fight["details"]["series"] = *series;
++        }
++        callback(AsstMsg::SubTaskExtraInfo, fight);
++        emit_fight_stopped(resolve_stop_reason());
++        return true;
++    }
++
+     if (sanity_cost.value_or(-1) < 0 || (series && (*series < 1 || *series > 10))) [[unlikely]] {
+         Log.error(__FUNCTION__, "unable to analyze sanity cost or series");
+         callback(AsstMsg::SubTaskExtraInfo, fight);
+@@ -102,6 +219,7 @@ bool asst::FightTimesTaskPlugin::_run()
+                 callback(AsstMsg::SubTaskExtraInfo, fight);
+                 return false;
+             }
++            m_last_sanity_cost = *sanity_cost;
+         }
+     }
+     else if (m_series > 0 && m_series < 11 && *series != m_series) {
+@@ -115,6 +233,7 @@ bool asst::FightTimesTaskPlugin::_run()
+                 callback(AsstMsg::SubTaskExtraInfo, fight);
+                 return false;
+             }
++            m_last_sanity_cost = *sanity_cost;
+         }
+     }
+ 
+@@ -127,6 +246,11 @@ bool asst::FightTimesTaskPlugin::_run()
+         m_task_ptr->set_enable(false); // 战斗次数超过上限
+         Log.info(__FUNCTION__, "fight times reached max");
+         fight["details"]["finished"] = true;
++        callback(AsstMsg::SubTaskExtraInfo, fight);
++        emit_fight_stopped(
++            m_pending_stop_reason.empty() ? std::string_view("times_reached")
++                                          : std::string_view(m_pending_stop_reason));
++        return true;
+     }
+     callback(AsstMsg::SubTaskExtraInfo, fight);
+     return true;
+@@ -174,6 +298,7 @@ std::optional<int> asst::FightTimesTaskPlugin::change_series(int sanity_current,
+     auto ret = select_series(true);
+     if (!ret && m_is_medicine_exhausted) { // 药品用完, 且没有次数可用, 理智作战结束
+         m_task_ptr->set_enable(false);
++        emit_fight_stopped("insufficient_sanity");
+     }
+     else if (!ret) {
+         ret = select_series(1) ? 1 : std::optional<int>();
+@@ -212,6 +337,7 @@ std::optional<int> asst::FightTimesTaskPlugin::change_series_new(int sanity_curr
+     std::optional<int> ret = select_series_new(target_times) ? target_times : std::optional<int>();
+     if (!ret && m_is_medicine_exhausted) { // 药品用完, 且没有次数可用, 理智作战结束
+         m_task_ptr->set_enable(false);
++        emit_fight_stopped("insufficient_sanity");
+     }
+     else if (!ret) {
+         ret = select_series_new(1) ? 1 : std::optional<int>();
+diff --git a/src/MaaCore/Task/Fight/FightTimesTaskPlugin.h b/src/MaaCore/Task/Fight/FightTimesTaskPlugin.h
+index 3a20f55..59b2993 100644
+--- a/src/MaaCore/Task/Fight/FightTimesTaskPlugin.h
++++ b/src/MaaCore/Task/Fight/FightTimesTaskPlugin.h
+@@ -1,4 +1,7 @@
+ #pragma once
++#include <string>
++#include <string_view>
++
+ #include "Common/AsstTypes.h"
+ #include "MaaUtils/NoWarningCVMat.hpp"
+ #include "Task/AbstractTaskPlugin.h"
+@@ -43,6 +46,16 @@ public:
+ 
+     void set_has_used_medicine() { m_has_used_medicine = true; }
+ 
++    int get_series_current() const noexcept { return m_series_current; }
++
++    void set_stop_reason(std::string reason);
++
++    bool has_pending_stop_reason() const noexcept { return !m_pending_stop_reason.empty(); }
++
++    void emit_pending_stop_reason();
++
++    void emit_fight_stopped(std::string_view reason);
++
+     // 识别 当前理智/最大理智
+     static std::optional<asst::SanityResult> analyze_sanity_remain(const cv::Mat& image);
+     // 识别 代理倍率
+@@ -73,6 +86,16 @@ private:
+     // 选择指定代理倍率
+     bool select_series_new(int times);
+ 
++    enum class RunMode
++    {
++        None,
++        StartButton1,
++        StopAfterStartButton1,
++        EmitStoppedOnly,
++    };
++
++    std::string_view resolve_stop_reason() const noexcept;
++
+     mutable int m_fight_times = 0;                // 已战斗次数
+     int m_fight_times_max = INT_MAX;              // 最大战斗次数
+     int m_series = -1;                            // 代理倍率
+@@ -80,5 +103,11 @@ private:
+     const int m_series_max = 10;                  // 最大代理倍率
+     mutable bool m_has_used_medicine = false;     // 是否使用过药品
+     mutable bool m_is_medicine_exhausted = false; // 是否药品、石头用完
++    int m_last_current_sanity = -1;
++    int m_last_sanity_cost = -1;
++    std::string m_pending_stop_reason;
++    mutable std::string m_immediate_stop_reason;
++    mutable RunMode m_run_mode = RunMode::None;
++    bool m_stopped_emitted = false;
+ };
+ }
+diff --git a/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.cpp b/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.cpp
+index 40bb203..da76b21 100644
+--- a/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.cpp
++++ b/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.cpp
+@@ -17,11 +17,24 @@
+ 
+ bool asst::MedicineCounterTaskPlugin::verify(AsstMsg msg, const json::value& details) const
+ {
+-    if (msg != AsstMsg::SubTaskStart || details.get("subtask", std::string()) != "ProcessTask") {
++    m_pending_stone_confirm = false;
++    if (details.get("subtask", std::string()) != "ProcessTask") {
+         return false;
+     }
+ 
+     const std::string task = details.get("details", "task", "");
++    if (msg == AsstMsg::SubTaskCompleted) {
++        if (task.ends_with("StoneConfirm")) {
++            m_pending_stone_confirm = true;
++            return true;
++        }
++        return false;
++    }
++
++    if (msg != AsstMsg::SubTaskStart) {
++        return false;
++    }
++
+     if (/*task.ends_with("MedicineConfirm") 走插件 */ task.ends_with("StoneConfirm")) {
+         m_has_used_medicine = true;
+     }
+@@ -35,6 +48,19 @@ bool asst::MedicineCounterTaskPlugin::_run()
+ {
+     LogTraceFunction;
+ 
++    if (m_pending_stone_confirm) {
++        m_pending_stone_confirm = false;
++        ++m_used_stone_count;
++        auto info = basic_info_with_what("UseStone");
++        info["details"]["count"] = 1;
++        info["details"]["total_used"] = m_used_stone_count;
++        if (m_max_stone_count >= 0) {
++            info["details"]["max_count"] = m_max_stone_count;
++        }
++        callback(AsstMsg::SubTaskExtraInfo, info);
++        return true;
++    }
++
+     if (m_used_count >= m_max_count && m_expire_days == 0) {
+         LogTrace << __FUNCTION__ << "Needn't to use medicines, used:" << m_used_count << ", max:" << m_max_count
+                  << ", expire_days:" << m_expire_days;
+diff --git a/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.h b/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.h
+index a19cc11..eb812be 100644
+--- a/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.h
++++ b/src/MaaCore/Task/Fight/MedicineCounterTaskPlugin.h
+@@ -16,12 +16,16 @@ public:
+ 
+     void set_count(int count) { m_max_count = count; }
+ 
++    void set_stone_count(int count) { m_max_stone_count = count; }
++
+     void set_expire_days(int value) { m_expire_days = value; }
+ 
+     void set_reduce_when_exceed(bool reduce) { m_reduce_when_exceed = reduce; }
+ 
+     int get_used_count() const { return m_used_count; }
+ 
++    int get_used_stone_count() const noexcept { return m_used_stone_count; }
++
+     static std::optional<int> get_target_of_sanity(const cv::Mat& image);
+     static std::optional<int> get_maximun_of_sanity(const cv::Mat& image);
+ 
+@@ -52,6 +56,9 @@ private:
+     bool m_dr_grandet = false;
+     int m_used_count = 0;
+     int m_max_count = 0;
++    int m_used_stone_count = 0;
++    int m_max_stone_count = -1;
++    mutable bool m_pending_stone_confirm = false;
+     mutable bool m_has_used_medicine = false; // 是否开过药品页面
+     bool m_reduce_when_exceed = false;        // 第一次开药品页面时, 超理智上限减少用药
+ };
+diff --git a/src/MaaCore/Task/Fight/StageDropsTaskPlugin.cpp b/src/MaaCore/Task/Fight/StageDropsTaskPlugin.cpp
+index e98cea2..36d8c92 100644
+--- a/src/MaaCore/Task/Fight/StageDropsTaskPlugin.cpp
++++ b/src/MaaCore/Task/Fight/StageDropsTaskPlugin.cpp
+@@ -11,6 +11,7 @@
+ #include "Config/TaskData.h"
+ #include "Controller/Controller.h"
+ #include "Status.h"
++#include "Task/Fight/FightTimesTaskPlugin.h"
+ #include "Task/ProcessTask.h"
+ #include "Task/ReportDataTask.h"
+ #include "Utils/Logger.hpp"
+@@ -93,7 +94,7 @@ bool asst::StageDropsTaskPlugin::_run()
+ 
+     if (!recognize_drops()) {
+         if (!check_stage_valid()) {
+-            stop_task();
++            stop_task("stage_without_reward");
+         }
+         return false;
+     }
+@@ -102,8 +103,11 @@ bool asst::StageDropsTaskPlugin::_run()
+     }
+     drop_info_callback();
+ 
+-    if (!check_stage_valid() || check_specify_quantity()) {
+-        stop_task();
++    if (!check_stage_valid()) {
++        stop_task("stage_without_reward");
++    }
++    else if (check_specify_quantity()) {
++        stop_task("drops_reached");
+     }
+ 
+     if (m_is_annihilation) {
+@@ -238,7 +242,7 @@ bool asst::StageDropsTaskPlugin::recognize_drops()
+                     m_annihilation_weekly_process = { cur_num, total_num };
+                     if (cur_num >= total_num) {
+                         LogInfo << __FUNCTION__ << "Annihilation weekly limit reached, stop task";
+-                        stop_task();
++                        stop_task("annihilation_weekly_limit");
+                     }
+                 }
+             }
+@@ -289,9 +293,20 @@ void asst::StageDropsTaskPlugin::drop_info_callback()
+     json::value info = basic_info_with_what("StageDrops");
+     json::value& details = info["details"];
+     details["stars"] = m_stars;
+-    if (m_times >= 0) {
++    if (m_times > 0) {
+         details["cur_times"] = m_times;
+     }
++    else if (m_times == -1) {
++        details["cur_times"] = 1;
++    }
++    else if (m_times == -2) {
++        if (m_task_ptr != nullptr) {
++            if (auto fight_times_ptr = m_task_ptr->find_plugin<FightTimesTaskPlugin>();
++                fight_times_ptr && fight_times_ptr->get_series_current() > 0) {
++                details["cur_times"] = fight_times_ptr->get_series_current();
++            }
++        }
++    }
+     if (m_is_annihilation && m_annihilation_weekly_process.first >= 0 && m_annihilation_weekly_process.second > 0) {
+         details["annihilation_weekly_process"] =
+             json::array { m_annihilation_weekly_process.first, m_annihilation_weekly_process.second };
+@@ -514,8 +529,13 @@ bool asst::StageDropsTaskPlugin::check_specify_quantity() const
+     return false;
+ }
+ 
+-void asst::StageDropsTaskPlugin::stop_task()
++void asst::StageDropsTaskPlugin::stop_task(std::string reason)
+ {
++    if (!reason.empty() && m_task_ptr != nullptr) {
++        if (auto fight_times_ptr = m_task_ptr->find_plugin<FightTimesTaskPlugin>()) {
++            fight_times_ptr->set_stop_reason(std::move(reason));
++        }
++    }
+     m_cast_ptr->set_times_limit("StartButton1", 0)
+         .set_times_limit("StartButton2", 0)
+         .set_times_limit("MedicineConfirm", 0)
+diff --git a/src/MaaCore/Task/Fight/StageDropsTaskPlugin.h b/src/MaaCore/Task/Fight/StageDropsTaskPlugin.h
+index e824fce..ce0110a 100644
+--- a/src/MaaCore/Task/Fight/StageDropsTaskPlugin.h
++++ b/src/MaaCore/Task/Fight/StageDropsTaskPlugin.h
+@@ -41,7 +41,7 @@ private:
+     void set_start_button_delay();
+     bool check_stage_valid();
+     bool check_specify_quantity() const;
+-    void stop_task();
++    void stop_task(std::string reason = {});
+     bool upload_to_server(const std::string& subtask, ReportType report_type);
+     bool upload_to_penguin(); // 返回值表示该次掉落是否通过企鹅检查
+     void upload_to_yituliu();
+diff --git a/src/MaaCore/Task/Interface/FightTask.cpp b/src/MaaCore/Task/Interface/FightTask.cpp
+index 7dfbdf4..45d3562 100644
+--- a/src/MaaCore/Task/Interface/FightTask.cpp
++++ b/src/MaaCore/Task/Interface/FightTask.cpp
+@@ -62,6 +62,21 @@ asst::FightTask::FightTask(const AsstCallback& callback, Assistant* inst) :
+     m_subtasks.emplace_back(m_sidestory_reopen_task_ptr);
+ }
+ 
++bool asst::FightTask::run()
++{
++    bool ret = InterfaceTask::run();
++    if (ret && !need_exit() && m_fight_times_prt) {
++        m_fight_times_prt->set_task_id(m_task_id);
++        if (m_skip_by_zero_times.load()) {
++            m_fight_times_prt->emit_fight_stopped("times_reached");
++        }
++        else if (m_fight_times_prt->has_pending_stop_reason()) {
++            m_fight_times_prt->emit_pending_stop_reason();
++        }
++    }
++    return ret;
++}
++
+ bool asst::FightTask::set_params(const json::value& params)
+ {
+     LogTraceFunction;
+@@ -156,12 +171,14 @@ bool asst::FightTask::set_params(const json::value& params)
+     // times=0 视为跳过本任务（如库存保持判定无需进图）：禁用全部子任务。
+     // 任务排队中则瞬间以成功结束；已开始则在当前子任务的节点边界优雅中断。
+     if (times == 0) {
++        m_skip_by_zero_times.store(true);
+         m_start_up_task_ptr->set_enable(false);
+         m_stage_navigation_task_ptr->set_enable(false);
+         m_fight_task_ptr->set_enable(false);
+         m_sidestory_reopen_task_ptr->set_enable(false);
+     }
+     else if (!m_running) {
++        m_skip_by_zero_times.store(false);
+         // times>0 重新下发时，恢复可能被 times=0 禁用的启动子任务，保证状态可逆；
+         // 其余子任务的 enable 由上方 !m_running 块按最新参数重算
+         m_start_up_task_ptr->set_enable(true);
+@@ -174,6 +191,7 @@ bool asst::FightTask::set_params(const json::value& params)
+         .set_times_limit("StartButton1", times)
+         .set_times_limit("StartButton2", times);
+     m_medicine_plugin->set_count(medicine);
++    m_medicine_plugin->set_stone_count(stone);
+     m_medicine_plugin->set_expire_days(medicine_expire_days);
+     m_medicine_plugin->set_dr_grandet(is_dr_grandet);
+     m_dr_grandet_task_plugin_ptr->set_enable(is_dr_grandet);
+diff --git a/src/MaaCore/Task/Interface/FightTask.h b/src/MaaCore/Task/Interface/FightTask.h
+index 586ff80..d965b87 100644
+--- a/src/MaaCore/Task/Interface/FightTask.h
++++ b/src/MaaCore/Task/Interface/FightTask.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "Task/InterfaceTask.h"
+ 
++#include <atomic>
+ #include <memory>
+ 
+ namespace asst
+@@ -21,9 +22,11 @@ public:
+     FightTask(const AsstCallback& callback, Assistant* inst);
+     virtual ~FightTask() override = default;
+ 
++    virtual bool run() override;
+     virtual bool set_params(const json::value& params) override;
+ 
+ protected:
++    std::atomic<bool> m_skip_by_zero_times { false };
+     std::shared_ptr<ProcessTask> m_start_up_task_ptr = nullptr;
+     std::shared_ptr<StageNavigationTask> m_stage_navigation_task_ptr = nullptr;
+     std::shared_ptr<ProcessTask> m_fight_task_ptr = nullptr;
+diff --git a/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.cpp b/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.cpp
+index 16d55f4..c0b3497 100644
+--- a/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.cpp
++++ b/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.cpp
+@@ -173,6 +173,9 @@ bool asst::StageDropsImageAnalyzer::analyze_times()
+ bool asst::StageDropsImageAnalyzer::analyze_stars()
+ {
+     LogTraceFunction;
++    m_is_adverse = false;
++    m_stars = 0;
++
+     static const std::unordered_map<std::string, int> StarsTaskName = {
+         { "StageDrops-Stars-2", 2 },
+         { "StageDrops-Stars-3", 3 },
+@@ -181,6 +184,7 @@ bool asst::StageDropsImageAnalyzer::analyze_stars()
+ 
+     Matcher analyzer(m_image);
+     int matched_stars = 0;
++    bool matched_adverse = false;
+     double max_score = 0.0;
+ 
+ #ifdef ASST_DEBUG
+@@ -189,7 +193,10 @@ bool asst::StageDropsImageAnalyzer::analyze_stars()
+ 
+     for (const auto& [task_name, stars] : StarsTaskName) {
+         auto task_ptr = Task.get(task_name);
+-        analyzer.set_task_info(task_name);
++        if (!task_ptr) {
++            continue;
++        }
++        analyzer.set_task_info(task_ptr);
+ 
+         if (!analyzer.analyze()) {
+             continue;
+@@ -198,14 +205,48 @@ bool asst::StageDropsImageAnalyzer::analyze_stars()
+         if (auto score = analyzer.get_result().score; score > max_score) {
+             max_score = score;
+             matched_stars = stars;
++            matched_adverse = (task_name == "StageDrops-Stars-Adverse");
+ #ifdef ASST_DEBUG
+             matched_rect = analyzer.get_result().rect;
+ #endif
+         }
+     }
++
++    if (matched_stars == 0) {
++        if (auto stars2_task = Task.get("StageDrops-Stars-2")) {
++            const cv::Mat& stars2_templ = TemplResource::get_instance().get_templ("StageDrops-Stars-2.png");
++            const cv::Rect unlit_slot(137, 0, 68, 58);
++            const cv::Rect target_slot(64, 0, 68, 58);
++            if (!stars2_templ.empty() && unlit_slot.x + unlit_slot.width <= stars2_templ.cols &&
++                unlit_slot.y + unlit_slot.height <= stars2_templ.rows &&
++                target_slot.x + target_slot.width <= stars2_templ.cols &&
++                target_slot.y + target_slot.height <= stars2_templ.rows) {
++                cv::Mat one_star_templ = stars2_templ.clone();
++                stars2_templ(unlit_slot).copyTo(one_star_templ(target_slot));
++
++                analyzer.set_task_info(stars2_task);
++                analyzer.set_templ(std::move(one_star_templ));
++                if (analyzer.analyze()) {
++                    matched_stars = 1;
++#ifdef ASST_DEBUG
++                    matched_rect = analyzer.get_result().rect;
++#endif
++                }
++            }
++            else {
++                Log.warn(
++                    __FUNCTION__,
++                    "StageDrops-Stars-2.png size invalid for 1-star synthesis:",
++                    stars2_templ.cols,
++                    stars2_templ.rows);
++            }
++        }
++    }
++
+     m_stars = matched_stars;
++    m_is_adverse = matched_adverse;
+ 
+-    Log.info(__FUNCTION__, "stars", m_stars);
++    Log.info(__FUNCTION__, "stars", m_stars, "is_adverse", m_is_adverse);
+ 
+ #ifdef ASST_DEBUG
+     cv::rectangle(m_image_draw, make_rect<cv::Rect>(matched_rect), cv::Scalar(0, 0, 255), 2);
+diff --git a/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.h b/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.h
+index eedd854..f4e1c89 100644
+--- a/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.h
++++ b/src/MaaCore/Vision/Miscellaneous/StageDropsImageAnalyzer.h
+@@ -18,11 +18,13 @@ public:
+ 
+     StageKey get_stage_key() const;
+     int get_stars() const noexcept;
++    bool is_adverse() const noexcept { return m_is_adverse; }
+     int get_times() const noexcept;
+ 
+     // <drop_type, <item_id, quantity>>
+     const auto& get_drops() const noexcept { return m_drops; }
+ 
++    bool analyze_stars();
+     bool analyze_baseline();
+ 
+     std::vector<std::pair<Rect, StageDropType>> get_baseline() const noexcept { return m_baseline; }
+@@ -35,7 +37,6 @@ public:
+ protected:
+     bool analyze_stage_code();
+     bool analyze_times();
+-    bool analyze_stars();
+     bool analyze_difficulty();
+     bool analyze_drops();
+     // 落叶殇火 活动（异格夜刀）, act24side, 2023-03
+@@ -56,6 +57,7 @@ protected:
+     int m_times = -1; // -2 means recognition failed, -1 means not found
+     StageDifficulty m_difficulty = StageDifficulty::Normal;
+     int m_stars = 0;
++    bool m_is_adverse = false;
+     std::vector<std::pair<Rect, StageDropType>> m_baseline;
+     // <drop_type, <item_id, quantity>>
+     std::vector<StageDropInfo> m_drops;
+-- 
+2.56.1
+
