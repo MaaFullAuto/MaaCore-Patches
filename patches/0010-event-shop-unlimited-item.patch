@@ -1,0 +1,363 @@
+From 422d14c2d8472cda74be33e6ef6948f352c7cf31 Mon Sep 17 00:00:00 2001
+From: nemowang <nemowang@outlook.com>
+Date: Thu, 10 Dec 2026 16:57:16 +0800
+Subject: [PATCH] =?UTF-8?q?shop:=20=E6=B4=BB=E5=8A=A8=E5=95=86=E5=BA=97?=
+ =?UTF-8?q?=E6=9C=89=E9=99=90=E6=B1=A0=E6=B8=85=E7=A9=BA=E5=90=8E=E6=94=AF?=
+ =?UTF-8?q?=E6=8C=81=E8=87=AA=E5=8A=A8=E5=85=91=E6=8D=A2=E6=8C=87=E5=AE=9A?=
+ =?UTF-8?q?=E6=97=A0=E9=99=90=E6=B1=A0=E5=95=86=E5=93=81?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ src/MaaCore/Task/Interface/CustomTask.cpp     |   9 +
+ .../Task/MiniGame/EventShopTaskPlugin.cpp     | 209 +++++++++++++++++-
+ .../Task/MiniGame/EventShopTaskPlugin.h       |  11 +-
+ 3 files changed, 225 insertions(+), 4 deletions(-)
+
+diff --git a/src/MaaCore/Task/Interface/CustomTask.cpp b/src/MaaCore/Task/Interface/CustomTask.cpp
+index 6664ed7..a2511d8 100644
+--- a/src/MaaCore/Task/Interface/CustomTask.cpp
++++ b/src/MaaCore/Task/Interface/CustomTask.cpp
+@@ -111,6 +111,7 @@ bool asst::CustomTask::parse_and_register_event_shop(const std::string& task_nam
+     }
+ 
+     std::vector<std::string> blacklist;
++    std::string unlimited_item;
+     if (auto params_opt = params.find<json::object>("params")) {
+         if (auto event_shop_opt = params_opt->find<json::object>("event_shop")) {
+             if (auto blacklist_opt = event_shop_opt->find<json::array>("blacklist")) {
+@@ -124,6 +125,13 @@ bool asst::CustomTask::parse_and_register_event_shop(const std::string& task_nam
+                     }
+                 }
+             }
++            if (auto unlimited_opt = event_shop_opt->find<std::string>("unlimited_item")) {
++                unlimited_item = *unlimited_opt;
++            } else if (
++                event_shop_opt->contains("unlimited_item") && !event_shop_opt->at("unlimited_item").is_null()) {
++                LogError << "set_params failed, event shop unlimited_item is not string";
++                return false;
++            }
+         }
+     }
+ 
+@@ -137,6 +145,7 @@ bool asst::CustomTask::parse_and_register_event_shop(const std::string& task_nam
+     }
+     plugin_ptr->set_retry_times(0);
+     plugin_ptr->set_blacklist(std::move(blacklist));
++    plugin_ptr->set_unlimited_item(std::move(unlimited_item));
+     return true;
+ }
+ 
+diff --git a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp
+index c940382..b7bde59 100644
+--- a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp
++++ b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.cpp
+@@ -8,12 +8,14 @@
+ #include "Controller/Controller.h"
+ #include "Task/ProcessTask.h"
+ #include "Utils/Logger.hpp"
++#include "Vision/Matcher.h"
+ #include "Vision/MultiMatcher.h"
+ #include "Vision/OCRer.h"
+ 
+ bool asst::EventShopTaskPlugin::run()
+ {
+     m_purchased_count = 0;
++    m_unlimited_purchased_count = 0;
+     m_result_reason.clear();
+     m_error_detail.clear();
+     return AbstractTaskPlugin::run();
+@@ -35,6 +37,9 @@ json::value asst::EventShopTaskPlugin::basic_info() const
+         auto& details = info["details"];
+         details["reason"] = m_result_reason;
+         details["purchased_count"] = m_purchased_count;
++        if (!m_unlimited_item.empty() || m_unlimited_purchased_count > 0) {
++            details["unlimited_purchased_count"] = m_unlimited_purchased_count;
++        }
+         if (!m_error_detail.empty()) {
+             details["error"] = m_error_detail;
+         }
+@@ -47,11 +52,17 @@ void asst::EventShopTaskPlugin::set_blacklist(std::vector<std::string> blacklist
+     m_blacklist = std::move(blacklist);
+ }
+ 
++void asst::EventShopTaskPlugin::set_unlimited_item(std::string item)
++{
++    m_unlimited_item = std::move(item);
++}
++
+ bool asst::EventShopTaskPlugin::_run()
+ {
+     LogTraceFunction;
+ 
+     m_purchased_count = 0;
++    m_unlimited_purchased_count = 0;
+     m_result_reason.clear();
+     m_error_detail.clear();
+ 
+@@ -110,6 +121,12 @@ bool asst::EventShopTaskPlugin::_run()
+                 ++m_purchased_count;
+                 continue;
+             case PurchaseResult::UnlimitedReached:
++                if (!m_unlimited_item.empty()) {
++                    drain_unlimited_item(true);
++                    if (need_exit()) {
++                        return false;
++                    }
++                }
+                 return finish_success("unlimited_reached");
+             case PurchaseResult::Underfunded:
+                 return finish_success("underfunded");
+@@ -125,6 +142,12 @@ bool asst::EventShopTaskPlugin::_run()
+ 
+         if (swipe_times >= MaxSwipeTimes) {
+             LogInfo << "Event shop reached the end of available commodities";
++            if (!m_unlimited_item.empty()) {
++                drain_unlimited_item(false);
++                if (need_exit()) {
++                    return false;
++                }
++            }
+             return finish_success("completed");
+         }
+         if (!swipe_store()) {
+@@ -219,12 +242,192 @@ bool asst::EventShopTaskPlugin::is_blacklisted(std::string_view commodity_name)
+     });
+ }
+ 
+-asst::EventShopTaskPlugin::PurchaseResult asst::EventShopTaskPlugin::purchase_selected_commodity() const
++bool asst::EventShopTaskPlugin::is_unlimited_target(std::string_view commodity_name) const
++{
++    if (m_unlimited_item.empty()) {
++        return false;
++    }
++    const auto& ocr_config = OcrConfig::get_instance();
++    return ocr_config.process_equivalence_class(std::string(commodity_name)) ==
++           ocr_config.process_equivalence_class(m_unlimited_item);
++}
++
++std::vector<asst::MatchRect> asst::EventShopTaskPlugin::select_unlimited_commodities(const cv::Mat& image) const
++{
++    std::vector<MatchRect> matched;
++    const auto click_task = Task.get<MatchTaskInfo>("SS@Store@ClickItem");
++    if (!click_task) {
++        LogError << "Event shop click task not found for unlimited drain";
++        return matched;
++    }
++
++    MultiMatcher matcher(image);
++    matcher.set_task_info(click_task);
++    matcher.set_roi({ 0, click_task->roi.y, image.cols, click_task->roi.height });
++    auto results = matcher.analyze();
++    if (!results || results->empty()) {
++        return matched;
++    }
++
++    // Infinite-pool commodities live at the right end of the shop.
++    std::ranges::sort(*results, [](const MatchRect& lhs, const MatchRect& rhs) {
++        return lhs.rect.x > rhs.rect.x;
++    });
++
++    for (const auto& commodity : *results) {
++        auto commodity_name = recognize_commodity_name(image, commodity.rect);
++        if (!commodity_name) {
++            continue;
++        }
++        if (is_unlimited_target(*commodity_name)) {
++            LogInfo << "Event shop matched unlimited target:" << *commodity_name << "button:" << commodity.rect;
++            matched.push_back(commodity);
++        }
++    }
++    return matched;
++}
++
++bool asst::EventShopTaskPlugin::is_popup_unlimited() const
++{
++    const auto check_task = Task.get<MatchTaskInfo>("SS@Store@CheckUnlimited");
++    if (!check_task) {
++        LogError << "Event shop CheckUnlimited task not found";
++        return false;
++    }
++
++    for (int attempt = 0; attempt < 3 && !need_exit(); ++attempt) {
++        const cv::Mat image = ctrler()->get_image();
++        if (need_exit()) {
++            return false;
++        }
++        Matcher matcher(image);
++        matcher.set_task_info(check_task);
++        if (matcher.analyze()) {
++            return true;
++        }
++        if (attempt < 2 && !sleep(250)) {
++            return false;
++        }
++    }
++    return false;
++}
++
++bool asst::EventShopTaskPlugin::dismiss_popup() const
++{
++    // Top-center header backdrop: outside Back/Home buttons, outside modal, and above commodity cards.
++    ctrler()->click(Rect { 560, 20, 160, 45 });
++    return sleep(500);
++}
++
++void asst::EventShopTaskPlugin::drain_unlimited_item(bool popup_already_open)
++{
++    LogInfo << "Event shop entering unlimited drain for:" << m_unlimited_item;
++    if (popup_already_open && !dismiss_popup()) {
++        return;
++    }
++
++    const auto click_task = Task.get<MatchTaskInfo>("SS@Store@ClickItem");
++    const int click_delay = click_task ? click_task->post_delay : 500;
++
++    int unlimited_swipes = 0;
++    while (!need_exit()) {
++        const cv::Mat image = ctrler()->get_image();
++        if (need_exit()) {
++            return;
++        }
++
++        const auto candidates = select_unlimited_commodities(image);
++        for (const auto& commodity : candidates) {
++            if (need_exit()) {
++                return;
++            }
++            ctrler()->click(commodity.rect);
++            if (!sleep(click_delay)) {
++                return;
++            }
++            if (!is_popup_unlimited()) {
++                LogInfo << "Event shop candidate is not unlimited, dismissing popup";
++                if (!dismiss_popup()) {
++                    return;
++                }
++                continue;
++            }
++
++            // Confirmed unlimited target popup is open; loop MAX purchases until currency is drained.
++            for (int buy = 0; buy < MaxUnlimitedPurchases && !need_exit(); ++buy) {
++                if (buy > 0) {
++                    const cv::Mat next_image = ctrler()->get_image();
++                    if (need_exit()) {
++                        return;
++                    }
++                    const auto next_candidates = select_unlimited_commodities(next_image);
++                    if (next_candidates.empty()) {
++                        LogWarn << "Event shop lost unlimited target after purchase";
++                        return;
++                    }
++                    ctrler()->click(next_candidates.front().rect);
++                    if (!sleep(click_delay)) {
++                        return;
++                    }
++                    if (!is_popup_unlimited()) {
++                        LogWarn << "Event shop reopened popup is no longer unlimited";
++                        dismiss_popup();
++                        return;
++                    }
++                }
++
++                const PurchaseResult res = purchase_selected_commodity(true);
++                if (need_exit()) {
++                    return;
++                }
++                switch (res) {
++                case PurchaseResult::Continue:
++                    ++m_unlimited_purchased_count;
++                    continue;
++                case PurchaseResult::Underfunded:
++                    LogInfo << "Event shop unlimited target currency drained, purchases:"
++                            << m_unlimited_purchased_count;
++                    dismiss_popup();
++                    return;
++                case PurchaseResult::Failed:
++                default:
++                    LogWarn << "Event shop unlimited target purchase stopped unexpectedly";
++                    dismiss_popup();
++                    return;
++                }
++            }
++            return;
++        }
++
++        if (unlimited_swipes >= MaxSwipeTimes) {
++            LogInfo << "Event shop unlimited target not found after scanning:" << m_unlimited_item;
++            return;
++        }
++        if (!swipe_store()) {
++            return;
++        }
++        ++unlimited_swipes;
++    }
++}
++
++asst::EventShopTaskPlugin::PurchaseResult
++    asst::EventShopTaskPlugin::purchase_selected_commodity(bool allow_unlimited) const
+ {
+     ProcessTask purchase_task(*this, { "SS@Store@PurchaseSelected" });
+     purchase_task.set_retry_times(RetryTimesDefault);
+-    if (!purchase_task.override_next("SS@Store@CheckUnlimited", {}) ||
+-        !purchase_task.override_next("SS@Store@PurchasedConfirm", {}) ||
++    if (allow_unlimited) {
++        if (!purchase_task.override_next(
++                "SS@Store@PurchaseSelected",
++                { "SS@Store@ChooseMaxAmount", "SS@Store@Purchase" }) ||
++            !purchase_task.override_next("SS@Store@UnderfundedOCR", {})) {
++            LogError << "Event shop failed to configure unlimited purchase flow";
++            return PurchaseResult::Failed;
++        }
++    } else if (!purchase_task.override_next("SS@Store@CheckUnlimited", {})) {
++        LogError << "Event shop failed to configure unlimited check";
++        return PurchaseResult::Failed;
++    }
++    if (!purchase_task.override_next("SS@Store@PurchasedConfirm", {}) ||
+         !purchase_task.override_next("SS@Store@RecruitSkipped", {}) ||
+         !purchase_task.override_next("SS@Store@Underfunded", {})) {
+         LogError << "Event shop failed to configure purchase flow";
+diff --git a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h
+index 0c81c11..67ebd34 100644
+--- a/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h
++++ b/src/MaaCore/Task/MiniGame/EventShopTaskPlugin.h
+@@ -22,6 +22,7 @@ public:
+     virtual json::value basic_info() const override;
+ 
+     void set_blacklist(std::vector<std::string> blacklist);
++    void set_unlimited_item(std::string item);
+ 
+ protected:
+     virtual bool _run() override;
+@@ -36,18 +37,26 @@ private:
+     };
+ 
+     std::optional<MatchRect> select_commodity(const cv::Mat& image) const;
++    std::vector<MatchRect> select_unlimited_commodities(const cv::Mat& image) const;
+     std::optional<std::string> recognize_commodity_name(const cv::Mat& image, const Rect& commodity) const;
+     bool is_blacklisted(std::string_view commodity_name) const;
+-    PurchaseResult purchase_selected_commodity() const;
++    bool is_unlimited_target(std::string_view commodity_name) const;
++    bool is_popup_unlimited() const;
++    bool dismiss_popup() const;
++    void drain_unlimited_item(bool popup_already_open);
++    PurchaseResult purchase_selected_commodity(bool allow_unlimited = false) const;
+     bool swipe_store() const;
+     void report_result(std::string reason, std::string error_detail = {});
+ 
+     std::vector<std::string> m_blacklist;
++    std::string m_unlimited_item;
+     int m_purchased_count = 0;
++    int m_unlimited_purchased_count = 0;
+     std::string m_result_reason;
+     std::string m_error_detail;
+ 
+     inline static constexpr int MaxSwipeTimes = 10;
+     inline static constexpr int MaxPurchaseTimes = 100;
++    inline static constexpr int MaxUnlimitedPurchases = 20;
+ };
+ } // namespace asst
+-- 
+2.56.1
+
