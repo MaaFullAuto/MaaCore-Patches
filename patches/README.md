@@ -16,7 +16,6 @@
 | `0001-assistant-clear-running-before-terminal-callback.patch` | 终态回调（`AllTasksCompleted` / `TaskChainStopped`）前清空 `m_running`/`m_thread_idle` 并去掉完成后误等 `task_delay` 的窗口 | 上游修复即删 |
 | `0002-startup-taskid-and-process-full-task.patch` | 修复 `StartUpTask` 子任务 `taskid: 0`、补充 `StartUpStage` 回调，并在 `ProcessTask` 回调补充未截断的 `full_task` | 上游修复即删 |
 | `0003-templ-resource-win-long-paths.patch` | Windows `TemplResource` 扫描与读图支持 `\\?\` 长路径（突破 260 字符 `MAX_PATH`） | 上游修复即删 |
-| `0004-sidestory-reopen-stage-limit.patch` | `SideStoryReopenTask` 关卡上限提升至 20 并修复两位数关号 ASCII 拼接 bug | 上游修复即删 |
 | `0005-event-shop-structured-result-and-error.patch` | 修复 `EventShopTaskPlugin` 20 次静默重试与计数偏移、支持空黑名单、输出 `EventShopResult` 结构化结果，并通过 `ProcessTask::mark_failed()` 将插件错误传播到 `TaskChainError` | 上游合入即删 |
 | `0006-fight-structured-callbacks.patch` | `FightTask` 输出 `FightStopped`、`UseStone` 回调，补全单次结算 `StageDrops.cur_times`（不影响企鹅物流上传），并在 `StageDropsImageAnalyzer` 内存合成 1★ 模板与暴露 `is_adverse()` | 上游合入即删 |
 | `0007-infrast-originium-shard-recipe.patch` | `Infrast` 原生支持 `originium_shard_recipe`（`Orirock`/`Device`）并输出 `OriginiumShardRecipeSelected` / `OriginiumShardRecipeFailed` 回调 | 上游合入即删 |
