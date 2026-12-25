@@ -22,6 +22,7 @@
 | `0008-copilot-auto-restart-and-battle-result.patch` | `Copilot` 可选 `auto_restart` / `auto_restart_times` 漏怪检测与结算前撤退重开（对齐上游 PR #17535 协议）、`wait_for_result` 及 `CopilotBattleResult`（含胜负/星级/磨难）回调 | 上游合入 PR #17535 及结果回调后即删 |
 | `0009-sss-native-formation.patch` | `SSSCopilot` 启用原生 `BattleFormationTask`（支持 `formation` / `formation_opers` / `ignore_requirements` 参数、保全顶部快捷编队入口与 `SSSTeamConfirm` 衔接） | 上游支持保全自动编队后即删 |
 | `0010-event-shop-unlimited-item.patch` | `EventShopTaskPlugin` 支持可选 `unlimited_item` 参数，有限池清空后放宽扫描 ROI 校验无限标志并循环拉满兑换指定无限池商品至余额不足 | 上游支持无限池清仓后即删 |
+| `0011-account-switch-verify-selected-account.patch` | `AccountSwitchTask` 点击账号行可见部分的中心，点选后复核输入框，最多尝试 3 次。未确认目标账号时禁止登录，登录任务成功后才发送 `AccountSwitch` 回调 | 上游修复即删 |
 
 ## 生成与维护补丁
 
