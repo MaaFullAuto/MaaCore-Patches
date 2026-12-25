@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box smoke test for a built custom MaaCore.dll distribution."""
+"""Cross-platform black-box smoke test for a built custom MaaCore distribution."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import json
 import os
 import sys
 from pathlib import Path
+
+from targets import TARGETS, get_target
 
 REQUIRED_EXPORTS = (
     "AsstGetVersion",
@@ -33,8 +35,9 @@ def sha256_file(path: Path) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Smoke test built MaaCore.dll")
+    parser = argparse.ArgumentParser(description="Smoke test built MaaCore library")
     parser.add_argument("--dist", type=Path, default=Path("dist"), help="Path to dist directory")
+    parser.add_argument("--target", choices=sorted(TARGETS), default=None, help="Target platform")
     parser.add_argument(
         "--patches-dir",
         type=Path,
@@ -45,7 +48,7 @@ def main() -> int:
         "--expected-upstream",
         type=str,
         default=None,
-        help="Expected upstream tag (e.g. v6.23.3); defaults to upstream-tag.txt if present",
+        help="Expected upstream tag (e.g. v6.23.5); defaults to upstream-tag.txt if present",
     )
     parser.add_argument(
         "--expected-revision",
@@ -56,9 +59,17 @@ def main() -> int:
     args = parser.parse_args()
 
     dist_dir = args.dist.resolve()
-    dll_path = dist_dir / "MaaCore.dll"
-    if not dll_path.is_file():
-        print(f"ERROR: MaaCore.dll not found at {dll_path}", file=sys.stderr)
+    manifest_path = dist_dir / "manifest.json"
+    manifest: dict | None = None
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+
+    target_name = args.target or (manifest.get("target") if isinstance(manifest, dict) else None)
+    target = get_target(target_name)
+    lib_name = (manifest.get("core_library") if isinstance(manifest, dict) else None) or target.core_library
+    lib_path = dist_dir / lib_name
+    if not lib_path.is_file():
+        print(f"ERROR: Core library not found at {lib_path}", file=sys.stderr)
         return 1
 
     expected_upstream = args.expected_upstream
@@ -72,33 +83,31 @@ def main() -> int:
         print(f"ERROR: No numbered patches found in {args.patches_dir}", file=sys.stderr)
         return 1
 
-    manifest_path = dist_dir / "manifest.json"
     manifest_revision = None
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    if isinstance(manifest, dict):
         if isinstance(manifest.get("patch_revision"), int) and manifest["patch_revision"] > 0:
             manifest_revision = manifest["patch_revision"]
-        actual_sha = sha256_file(dll_path)
-        manifest_sha = str(manifest.get("maa_core_sha256", "")).lower()
+        actual_sha = sha256_file(lib_path)
+        manifest_sha = str(manifest.get("core_sha256", "")).lower()
         if manifest_sha and manifest_sha != actual_sha:
             print(
-                f"ERROR: manifest.json sha256 mismatch: {manifest_sha} != {actual_sha}",
+                f"ERROR: manifest.json core_sha256 mismatch: {manifest_sha} != {actual_sha}",
                 file=sys.stderr,
             )
             return 1
-        print(f"OK: manifest.json sha256 verified ({actual_sha[:16]}...)")
+        print(f"OK: manifest.json core_sha256 verified ({actual_sha[:16]}...)")
 
     if os.name == "nt":
         os.add_dll_directory(str(dist_dir))
-    dll = ctypes.CDLL(str(dll_path))
+    lib = ctypes.CDLL(str(lib_path))
 
-    missing = [sym for sym in REQUIRED_EXPORTS if not hasattr(dll, sym)]
+    missing = [sym for sym in REQUIRED_EXPORTS if not hasattr(lib, sym)]
     if missing:
         print(f"ERROR: Missing required exports: {missing}", file=sys.stderr)
         return 1
 
-    dll.AsstGetVersion.restype = ctypes.c_char_p
-    version_raw = dll.AsstGetVersion()
+    lib.AsstGetVersion.restype = ctypes.c_char_p
+    version_raw = lib.AsstGetVersion()
     if not version_raw:
         print("ERROR: AsstGetVersion() returned null/empty", file=sys.stderr)
         return 1
@@ -127,7 +136,7 @@ def main() -> int:
             )
             return 1
 
-    print(f"SMOKE_TEST_PASSED: {version} ({len(REQUIRED_EXPORTS)} exports verified)")
+    print(f"SMOKE_TEST_PASSED: [{target.name}] {version} ({len(REQUIRED_EXPORTS)} exports verified)")
     return 0
 
 

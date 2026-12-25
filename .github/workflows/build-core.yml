@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       publish_release:
-        description: 'Publish dist archive to GitHub Releases'
+        description: 'Publish dist archives to GitHub Releases'
         required: false
         default: false
         type: boolean
@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   detect-changes:
-    name: Detect Changes
+    name: Validate & Detect Changes
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.filter.outputs.build }}
@@ -42,6 +42,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Validate patches registry, scope, and documentation
+        run: python3 scripts/validate_patches.py --check-readme
+
       - name: Check build-relevant paths
         id: filter
         run: |
@@ -63,89 +67,107 @@ jobs:
           CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(upstream-tag\.txt|maaframework-tag\.txt|patches/.*\.patch|scripts/build-core\.ps1|scripts/smoke-test-core\.py|\.github/workflows/build-core\.yml|\.gitattributes)$'; then
+          if echo "$CHANGED" | grep -qE '^(upstream-tag\.txt|maaframework-tag\.txt|patches/.*\.patch|patches/patches\.toml|scripts/.*\.py|\.github/workflows/build-core\.yml|\.gitattributes)$'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
 
-  build-win-x64:
-    name: Build MaaCore (Windows x64)
+  resolve:
+    name: Resolve Release Metadata
     needs: detect-changes
     if: needs.detect-changes.outputs.build == 'true'
-    runs-on: windows-2025-vs2026
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.tags.outputs.upstream }}
+      framework: ${{ steps.tags.outputs.framework }}
+      patch_count: ${{ steps.tags.outputs.patch_count }}
+      patch_revision: ${{ steps.tags.outputs.patch_revision }}
+      release_tag: ${{ steps.tags.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve pinned tags and next revision
+        id: tags
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          upstream = os.environ.get("INPUT_UPSTREAM", "").strip() or Path("upstream-tag.txt").read_text(encoding="utf-8-sig").strip()
+          framework = os.environ.get("INPUT_FRAMEWORK", "").strip() or Path("maaframework-tag.txt").read_text(encoding="utf-8-sig").strip()
+          patch_count = len(list(Path("patches").glob("[0-9][0-9][0-9][0-9]-*.patch")))
+
+          subprocess.run(["git", "fetch", "--tags", "--force", "origin"], check=True)
+          pattern = re.compile(rf"^{re.escape(upstream)}-patches\.(\d+)$")
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          revision = 0
+          if ref.startswith("refs/tags/"):
+              m = pattern.match(ref_name)
+              if m:
+                  revision = int(m.group(1))
+          if revision <= 0:
+              tags_out = subprocess.check_output(["git", "tag", "-l", f"{upstream}-patches.*"], text=True)
+              max_rev = 0
+              for line in tags_out.splitlines():
+                  m = pattern.match(line.strip())
+                  if m:
+                      max_rev = max(max_rev, int(m.group(1)))
+              revision = max_rev + 1
+
+          release_tag = ref_name if ref.startswith("refs/tags/") else f"{upstream}-patches.{revision}"
+          print(f"Resolved upstream={upstream} framework={framework} patch_count={patch_count} revision={revision} release_tag={release_tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"upstream={upstream}\n")
+              fh.write(f"framework={framework}\n")
+              fh.write(f"patch_count={patch_count}\n")
+              fh.write(f"patch_revision={revision}\n")
+              fh.write(f"release_tag={release_tag}\n")
+          PY
+        env:
+          INPUT_UPSTREAM: ${{ inputs.upstream_tag }}
+          INPUT_FRAMEWORK: ${{ inputs.maaframework_tag }}
+
+  build:
+    name: Build MaaCore (${{ matrix.target }})
+    needs: [detect-changes, resolve]
+    if: needs.detect-changes.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win-x64
+            os: windows-2025-vs2026
+            archive: MaaCore-custom-win-x64.zip
+          # Future targets (uncomment once non-Windows host support is enabled):
+          # - target: linux-x64
+          #   os: ubuntu-24.04
+          #   archive: MaaCore-custom-linux-x64.tar.gz
+          # - target: macos-arm64
+          #   os: macos-15
+          #   archive: MaaCore-custom-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout patchset repo
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Resolve pinned tags and next revision
-        id: tags
-        shell: pwsh
-        run: |
-          $upstream = '${{ inputs.upstream_tag }}'
-          if ([string]::IsNullOrWhiteSpace($upstream)) {
-            $upstream = (Get-Content -Raw upstream-tag.txt).Trim()
-          }
-          $framework = '${{ inputs.maaframework_tag }}'
-          if ([string]::IsNullOrWhiteSpace($framework)) {
-            $framework = (Get-Content -Raw maaframework-tag.txt).Trim()
-          }
-          $patchCount = (Get-ChildItem -Path patches -Filter '[0-9][0-9][0-9][0-9]-*.patch').Count
-
-          git fetch --tags --force origin
-          $escapedUpstream = [regex]::Escape($upstream)
-          $pattern = "^$escapedUpstream-patches\.(\d+)$"
-
-          $revision = 0
-          if ("${{ github.ref }}".StartsWith('refs/tags/')) {
-            $tagName = "${{ github.ref_name }}"
-            if ($tagName -match $pattern) {
-              $revision = [int]$Matches[1]
-            }
-          }
-          if ($revision -le 0) {
-            $maxRev = 0
-            $existingTags = @(git tag -l "$upstream-patches.*")
-            foreach ($t in $existingTags) {
-              if ([string]::IsNullOrWhiteSpace($t)) {
-                continue
-              }
-              $trimmed = $t.Trim()
-              if ($trimmed -match $pattern) {
-                $num = [int]$Matches[1]
-                if ($num -gt $maxRev) {
-                  $maxRev = $num
-                }
-              }
-            }
-            $revision = $maxRev + 1
-          }
-
-          $releaseTag = if ("${{ github.ref }}".StartsWith('refs/tags/')) {
-            "${{ github.ref_name }}"
-          } else {
-            "$upstream-patches.$revision"
-          }
-          Write-Host "Resolved upstream=$upstream framework=$framework patch_count=$patchCount revision=$revision release_tag=$releaseTag"
-
-          "upstream=$upstream" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "framework=$framework" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "patch_count=$patchCount" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "patch_revision=$revision" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
       - name: Prepare upstream worktree and apply patches
-        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          .\scripts\build-core.ps1 `
-            -UpstreamTag "${{ steps.tags.outputs.upstream }}" `
-            -MaaFrameworkTag "${{ steps.tags.outputs.framework }}" `
-            -PatchRevision ${{ steps.tags.outputs.patch_revision }} `
-            -PrepareOnly
+          python scripts/build_core.py \
+            --target "${{ matrix.target }}" \
+            --upstream-tag "${{ needs.resolve.outputs.upstream }}" \
+            --maaframework-tag "${{ needs.resolve.outputs.framework }}" \
+            --patch-revision "${{ needs.resolve.outputs.patch_revision }}" \
+            --prepare-only
 
       - name: Cache MaaDeps and MaaFramework
         id: cache-deps
@@ -154,89 +176,117 @@ jobs:
           path: |
             work/maa/src/MaaUtils/MaaDeps
             .cache
-          key: win-x64-${{ steps.tags.outputs.upstream }}-${{ steps.tags.outputs.framework }}-${{ hashFiles('work/maa/tools/maadeps-download.py') }}
+          key: ${{ matrix.target }}-${{ needs.resolve.outputs.upstream }}-${{ needs.resolve.outputs.framework }}-${{ hashFiles('work/maa/tools/maadeps-download.py') }}
 
-      - name: Build MaaCore.dll (no WPF GUI)
-        shell: pwsh
+      - name: Build and package MaaCore
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $buildParams = @{
-            UpstreamTag     = "${{ steps.tags.outputs.upstream }}"
-            MaaFrameworkTag = "${{ steps.tags.outputs.framework }}"
-            PatchRevision   = [int]"${{ steps.tags.outputs.patch_revision }}"
-          }
-          if ("${{ steps.cache-deps.outputs.cache-hit }}" -eq 'true') {
-            $buildParams['SkipMaaDeps'] = $true
-          }
-          .\scripts\build-core.ps1 @buildParams
+          EXTRA_ARGS=""
+          if [ "${{ steps.cache-deps.outputs.cache-hit }}" = "true" ]; then
+            EXTRA_ARGS="--skip-maadeps"
+          fi
+          python scripts/build_core.py \
+            --target "${{ matrix.target }}" \
+            --upstream-tag "${{ needs.resolve.outputs.upstream }}" \
+            --maaframework-tag "${{ needs.resolve.outputs.framework }}" \
+            --patch-revision "${{ needs.resolve.outputs.patch_revision }}" \
+            --package "release-assets/${{ matrix.archive }}" \
+            $EXTRA_ARGS
+        shell: bash
 
-      - name: Run black-box DLL smoke test
-        shell: pwsh
+      - name: Run black-box shared library smoke test
         run: |
-          python .\scripts\smoke-test-core.py `
-            --dist .\dist `
-            --patches-dir .\patches `
-            --expected-upstream "${{ steps.tags.outputs.upstream }}" `
-            --expected-revision "${{ steps.tags.outputs.patch_revision }}"
+          python scripts/smoke_test_core.py \
+            --dist dist \
+            --target "${{ matrix.target }}" \
+            --patches-dir patches \
+            --expected-upstream "${{ needs.resolve.outputs.upstream }}" \
+            --expected-revision "${{ needs.resolve.outputs.patch_revision }}"
 
-      - name: Package dist archive and checksums
-        shell: pwsh
-        run: |
-          Compress-Archive -Path dist\* -DestinationPath MaaCore-custom-win-x64.zip -Force
-          $zipHash = (Get-FileHash -Algorithm SHA256 -Path MaaCore-custom-win-x64.zip).Hash.ToLowerInvariant()
-          $dllHash = (Get-FileHash -Algorithm SHA256 -Path dist\MaaCore.dll).Hash.ToLowerInvariant()
-          @(
-            "$zipHash  MaaCore-custom-win-x64.zip"
-            "$dllHash  MaaCore.dll"
-          ) | Set-Content -Encoding ascii -Path SHA256SUMS.txt
-          Get-Content SHA256SUMS.txt
-
-      - name: Upload MaaCore artifact
+      - name: Upload built archive artifact
         uses: actions/upload-artifact@v7
         with:
-          name: MaaCore-custom-win-x64
-          path: |
-            MaaCore-custom-win-x64.zip
-            SHA256SUMS.txt
-            dist/manifest.json
+          name: MaaCore-custom-${{ matrix.target }}
+          path: release-assets/${{ matrix.archive }}
           retention-days: 30
 
-      - name: Publish GitHub Release
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
-        shell: pwsh
+  release:
+    name: Publish GitHub Release
+    needs: [detect-changes, resolve, build]
+    if: >-
+      needs.detect-changes.outputs.build == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       startsWith(github.ref, 'refs/tags/v') ||
+       inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download all target archives
+        uses: actions/download-artifact@v7
+        with:
+          pattern: MaaCore-custom-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: ${{ needs.resolve.outputs.upstream }}
+          FRAMEWORK: ${{ needs.resolve.outputs.framework }}
+          PATCH_COUNT: ${{ needs.resolve.outputs.patch_count }}
+          PATCH_REVISION: ${{ needs.resolve.outputs.patch_revision }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
-          $tag = "${{ steps.tags.outputs.release_tag }}"
-          $patchList = (Get-ChildItem -Path patches -Filter '[0-9][0-9][0-9][0-9]-*.patch' | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
-          $shortSha = (git rev-parse --short HEAD).Trim()
-          $notes = @(
-            "Custom MaaCore.dll built from upstream ``${{ steps.tags.outputs.upstream }}`` (revision ``${{ steps.tags.outputs.patch_revision }}``, ${{ steps.tags.outputs.patch_count }} patches, ``MaaFramework`` ``${{ steps.tags.outputs.framework }}``, commit ``$shortSha``)."
-            ""
-            "### Applied Patches"
-            $patchList
-            ""
-            "### SHA-256"
-            '```text'
-            (Get-Content -Raw SHA256SUMS.txt).Trim()
-            '```'
-          ) -join "`n"
-          $PSNativeCommandUseErrorActionPreference = $false
-          gh release view $tag 2>$null | Out-Null
-          $exists = ($LASTEXITCODE -eq 0)
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ($exists) {
-            gh release upload $tag MaaCore-custom-win-x64.zip SHA256SUMS.txt dist/manifest.json --clobber
-          } else {
-            gh release create $tag MaaCore-custom-win-x64.zip SHA256SUMS.txt dist/manifest.json `
-              --title "MaaCore ${{ steps.tags.outputs.upstream }}+patches.${{ steps.tags.outputs.patch_revision }}" `
-              --notes $notes
-          }
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+
+          assets = sorted(p for p in Path("release-assets").iterdir() if p.is_file())
+          if not assets:
+              raise SystemExit("No release archives found under release-assets/")
+
+          entries = tomllib.loads(Path("patches/patches.toml").read_text(encoding="utf-8"))["patches"]
+          short_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+          upstream = os.environ["UPSTREAM"]
+          framework = os.environ["FRAMEWORK"]
+          patch_count = os.environ["PATCH_COUNT"]
+          revision = os.environ["PATCH_REVISION"]
+          tag = os.environ["RELEASE_TAG"]
+
+          patch_lines = [f"- `{e['file']}` — {e['summary']}" for e in entries]
+          notes = "\n".join([
+              f"Custom MaaCore built from upstream `{upstream}` (revision `{revision}`, {patch_count} patches, `MaaFramework` `{framework}`, commit `{short_sha}`).",
+              "",
+              "### Applied Patches",
+              *patch_lines,
+              "",
+              "> Integrity verification uses GitHub Releases native asset SHA-256 digests (`assets[].digest`); each archive also embeds `manifest.json`.",
+          ])
+          Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+
+          exists = subprocess.run(["gh", "release", "view", tag], capture_output=True).returncode == 0
+          asset_paths = [str(p) for p in assets]
+          if exists:
+              subprocess.run(["gh", "release", "upload", tag, *asset_paths, "--clobber"], check=True)
+              subprocess.run(["gh", "release", "edit", tag, "--notes-file", "release-notes.md"], check=True)
+          else:
+              subprocess.run(
+                  [
+                      "gh", "release", "create", tag, *asset_paths,
+                      "--title", f"MaaCore {upstream}+patches.{revision}",
+                      "--notes-file", "release-notes.md",
+                  ],
+                  check=True,
+              )
+          PY
 
   ci-gate:
     name: CI Gate
-    needs: [detect-changes, build-win-x64]
+    needs: [detect-changes, resolve, build, release]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -247,10 +297,14 @@ jobs:
             exit 1
           fi
           if [ "${{ needs.detect-changes.outputs.build }}" = "false" ]; then
-            echo "Docs/metadata-only change; skipping MaaCore build."
+            echo "Docs/metadata-only change; validation passed and MaaCore build skipped."
             exit 0
           fi
-          if [ "${{ needs.build-win-x64.result }}" != "success" ]; then
-            echo "MaaCore build failed: ${{ needs.build-win-x64.result }}"
+          if [ "${{ needs.resolve.result }}" != "success" ] || [ "${{ needs.build.result }}" != "success" ]; then
+            echo "MaaCore build failed: resolve=${{ needs.resolve.result }} build=${{ needs.build.result }}"
+            exit 1
+          fi
+          if [ "${{ needs.release.result }}" != "success" ] && [ "${{ needs.release.result }}" != "skipped" ]; then
+            echo "Release job failed: ${{ needs.release.result }}"
             exit 1
           fi
