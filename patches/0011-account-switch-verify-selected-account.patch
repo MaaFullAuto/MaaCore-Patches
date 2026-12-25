@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Fri, 25 Dec 2026 12:10:50 +0800
+Subject: [PATCH] =?UTF-8?q?startup=3A_=E7=99=BB=E5=BD=95=E5=89=8D=E5=A4=8D?=
+ =?UTF-8?q?=E6=A0=B8=E5=88=87=E6=8D=A2=E5=90=8E=E7=9A=84=E8=B4=A6=E5=8F=B7?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../Task/Miscellaneous/AccountSwitchTask.cpp       | 127 +++++++++++++--------
+ src/MaaCore/Task/Miscellaneous/AccountSwitchTask.h |  11 +-
+ 2 files changed, 84 insertions(+), 54 deletions(-)
+
+diff --git a/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.cpp b/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.cpp
+index 3398420..84ecf86 100644
+--- a/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.cpp
++++ b/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.cpp
+@@ -1,14 +1,15 @@
+ #include "AccountSwitchTask.h"
+ 
++#include <algorithm>
+ #include <meojson/json.hpp>
++#include <tuple>
+ 
+ #include "Config/TaskData.h"
+ #include "Controller/Controller.h"
+-#include "MaaUtils/ImageIo.h"
+ #include "Task/ProcessTask.h"
+ #include "Utils/Logger.hpp"
+-#include "Vision/MultiMatcher.h"
+-#include "Vision/RegionOCRer.h"
++#include "Vision/Matcher.h"
++#include "Vision/OCRer.h"
+ 
+ bool asst::AccountSwitchTask::_run()
+ {
+@@ -32,34 +33,65 @@ bool asst::AccountSwitchTask::_run()
+     if (!navigate_to_start_page()) {
+         return false;
+     }
+-    // 当前账号就是想要的
+-    bool equal = false;
+ 
+-    Log.info(m_client_type);
+-    if (m_client_type == "Official" || m_client_type == "txwy" || m_client_type == "YoStarKR") {
+-        equal = equal_current_account();
+-    }
+-    else if (m_client_type == "Bilibili") {
+-        equal = equal_current_account_b();
++    LogInfo << __FUNCTION__ << "client" << m_client_type;
++    const bool bili = m_client_type == "Bilibili";
++    const auto list_marker =
++        Task.get<MatchTaskInfo>(bili ? "AccountManagerTrashButtonBili" : "AccountManagerTrashButton");
++    if (!list_marker) {
++        LogError << __FUNCTION__ << "Missing account list marker";
++        return false;
+     }
+ 
++    // 列表可能遮住输入框，同一帧里仍有列表删除图标时不能把列表项当成当前账号。
++    const auto check_account = [this, bili, &list_marker]() {
++        const auto image = ctrler()->get_image();
++        if (image.empty()) {
++            return std::pair { false, false };
++        }
++        Matcher marker(image);
++        marker.set_task_info(list_marker);
++        const bool list_open = marker.analyze().has_value();
++        const bool matches = bili ? equal_current_account_b(image) : equal_current_account(image);
++        return std::pair { matches && !list_open, list_open };
++    };
++
++    auto [equal, list_open] = check_account();
+     if (equal) {
+         return click_manager_login_button();
+     }
+-    // 展开列表
+-    show_account_list();
+ 
+-    if (swipe_and_select() || swipe_and_select(true)) {
++    constexpr int MaxSelectionAttempts = 3;
++    const int list_bottom = list_marker->roi.y + list_marker->roi.height;
++    for (int attempt = 1; attempt <= MaxSelectionAttempts && !need_exit(); ++attempt) {
++        if (!list_open && !show_account_list()) {
++            LogWarn << __FUNCTION__ << "Failed to open account list, attempt" << attempt << "/" << MaxSelectionAttempts;
++            continue;
++        }
++        if (!swipe_and_select(list_bottom) && !swipe_and_select(list_bottom, true)) {
++            return false;
++        }
++        if (!sleep(500)) {
++            return false;
++        }
++
++        std::tie(equal, list_open) = check_account();
++        if (!equal) {
++            LogWarn << __FUNCTION__ << "Selected account not verified, skipping login, attempt" << attempt << "/"
++                    << MaxSelectionAttempts << "list open:" << list_open;
++            continue;
++        }
++        if (!click_manager_login_button()) {
++            return false;
++        }
++
+         json::value info = basic_info_with_what("AccountSwitch");
+-        // info["details"]["current_account"] = current_account;
+-        info["details"]["account_name"] = m_target_account;
++        info["details"]["account_name"] = m_account;
+         callback(AsstMsg::SubTaskExtraInfo, info);
+ 
+         return true;
+     }
+-    else {
+-        return false;
+-    }
++    return false;
+ }
+ 
+ bool asst::AccountSwitchTask::navigate_to_start_page()
+@@ -86,9 +118,9 @@ bool asst::AccountSwitchTask::navigate_to_start_page()
+     return false;
+ }
+ 
+-bool asst::AccountSwitchTask::equal_current_account()
++bool asst::AccountSwitchTask::equal_current_account(const cv::Mat& image)
+ {
+-    OCRer ocr(ctrler()->get_image());
++    OCRer ocr(image);
+     ocr.set_task_info("AccountCurrentOCR");
+     ocr.set_required({ m_account });
+     if (!ocr.analyze()) {
+@@ -97,9 +129,9 @@ bool asst::AccountSwitchTask::equal_current_account()
+     return true;
+ }
+ 
+-bool asst::AccountSwitchTask::equal_current_account_b()
++bool asst::AccountSwitchTask::equal_current_account_b(const cv::Mat& image)
+ {
+-    OCRer ocr(ctrler()->get_image());
++    OCRer ocr(image);
+     ocr.set_task_info("AccountCurrentOCRBili");
+     ocr.set_required({ m_account });
+     if (!ocr.analyze()) {
+@@ -110,9 +142,10 @@ bool asst::AccountSwitchTask::equal_current_account_b()
+ 
+ bool asst::AccountSwitchTask::click_manager_login_button()
+ {
+-    return ProcessTask(*this, { "AccountManagerLoginButton", "AccountManagerLoginButtonBili" })
+-        .set_retry_times(3)
+-        .run();
++    // ProcessTask 中断时也可能返回 true，不能据此上报切号成功。
++    const bool success =
++        ProcessTask(*this, { "AccountManagerLoginButton", "AccountManagerLoginButtonBili" }).set_retry_times(3).run();
++    return success && !need_exit();
+ }
+ 
+ bool asst::AccountSwitchTask::show_account_list()
+@@ -120,20 +153,14 @@ bool asst::AccountSwitchTask::show_account_list()
+     return ProcessTask(*this, { "AccountManagerListAccount", "AccountManagerListAccountBili" }).run();
+ }
+ 
+-bool asst::AccountSwitchTask::swipe_and_select(bool to_top)
++bool asst::AccountSwitchTask::swipe_and_select(int list_bottom, bool to_top)
+ {
+-    if (need_exit()) {
+-        return false;
+-    }
+-    // 下滑寻找账号
+     int repeat = 0;
+-    bool click = false;
+     while (!need_exit()) {
+-        click = select_account();
+-        if (click) {
+-            return click_manager_login_button();
++        if (select_account(list_bottom)) {
++            return true;
+         }
+-        if (repeat++ > 20) {
++        if (need_exit() || repeat++ > 20) {
+             // 没找到对应账号
+             return false;
+         }
+@@ -147,25 +174,29 @@ void asst::AccountSwitchTask::swipe_account_list(bool to_top)
+     ProcessTask(*this, { to_top ? "AccountListSwipeToTop" : "AccountListSwipe" }).run();
+ }
+ 
+-bool asst::AccountSwitchTask::select_account()
++bool asst::AccountSwitchTask::select_account(int list_bottom)
+ {
+     LogTraceFunction;
+ 
+-    sleep(200);
+-    auto raw_img = ctrler()->get_image();
+-    OCRer ocr(ctrler()->get_image());
+-    if (m_client_type == "Official" || m_client_type == "txwy" || m_client_type == "YoStarKR") {
+-        ocr.set_use_char_model(true);
+-    }
+-    else if (m_client_type == "Bilibili") {
++    if (!sleep(200)) {
++        return false;
+     }
++    OCRer ocr(ctrler()->get_image());
++    ocr.set_use_char_model(m_client_type != "Bilibili");
+     ocr.set_required({ m_account });
+-    if (!ocr.analyze()) {
++    const auto results = ocr.analyze();
++    if (!results || need_exit()) {
+         return false;
+     }
+ 
+-    asst::Rect roi = ocr.get_result().front().rect;
+-    m_target_account = ocr.get_result().front().text;
+-    ctrler()->click(roi);
++    // 以列表删除图标的识别区下沿保守裁切，点可见部分的中心，四周至少留 2 像素。
++    const auto& roi = results->front().rect;
++    const int height = std::min(roi.height, list_bottom - roi.y);
++    if (roi.width < 5 || height < 5) {
++        return false;
++    }
++    if (!ctrler()->click(Point { roi.x + roi.width / 2, roi.y + height / 2 })) {
++        LogWarn << __FUNCTION__ << "Account click failed, checking current account";
++    }
+     return true;
+ }
+diff --git a/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.h b/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.h
+index e01b64d..1497488 100644
+--- a/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.h
++++ b/src/MaaCore/Task/Miscellaneous/AccountSwitchTask.h
+@@ -20,20 +20,19 @@ private:
+ 
+     // 导航至账号管理页
+     bool navigate_to_start_page();
+-    bool equal_current_account();
+-    bool equal_current_account_b();
++    bool equal_current_account(const cv::Mat& image);
++    bool equal_current_account_b(const cv::Mat& image);
+     // 账号列表里面点登录
+     bool click_manager_login_button();
+     // 打开账号列表
+     bool show_account_list();
+-    bool swipe_and_select(bool to_top = false);
++    bool swipe_and_select(int list_bottom, bool to_top = false);
+     // 往下滑账号列表
+     void swipe_account_list(bool to_top = false);
+-    // 识别并选择m_account
+-    bool select_account();
++    // 找到可点击的目标行并尝试点选，是否选中由输入框复核
++    bool select_account(int list_bottom);
+ 
+     std::string m_account;
+-    std::string m_target_account;
+     std::string m_client_type; // 客户端类型
+     const std::vector<std::string> SupportedClientType = { "Official",
+                                                            "Bilibili",
+-- 
+2.56.1
+
