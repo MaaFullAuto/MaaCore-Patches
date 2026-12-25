@@ -152,6 +152,9 @@ jobs:
           #   os: macos-15
           #   archive: MaaCore-custom-macos-arm64.tar.gz
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout patchset repo
         uses: actions/checkout@v7
@@ -193,7 +196,6 @@ jobs:
             --patch-revision "${{ needs.resolve.outputs.patch_revision }}" \
             --package "release-assets/${{ matrix.archive }}" \
             $EXTRA_ARGS
-        shell: bash
 
       - name: Run black-box shared library smoke test
         run: |
