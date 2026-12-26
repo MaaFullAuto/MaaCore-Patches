@@ -1,0 +1,128 @@
+# MaaCore 补丁元数据清单（唯一事实源）
+#
+# 每次新增、修改或删除 `patches/*.patch` 时，必须同步更新本文件与 `patches/README.md`。
+# `scripts/validate_patches.py` 会在本地构建与 CI 中强校验：
+#   1. `patches/[0-9][0-9][0-9][0-9]-*.patch` 与本清单严格一一对应
+#   2. `depends_on` 依赖顺序严格满足前置补丁先应用
+#   3. 所有补丁仅触及 `src/MaaCore/` 目录
+#   4. `track-upstream.yml` 读取 `upstream_prs` 自动检查已合入上游的 PR 并提醒删补丁
+
+[[patches]]
+id = "0001"
+file = "0001-assistant-clear-running-before-terminal-callback.patch"
+category = "bugfix"
+summary = "终态回调（AllTasksCompleted / TaskChainStopped）前清空 m_running / m_thread_idle、释放锁，并移除队列空后误等 task_delay 的窗口"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 Assistant::working_proc() 在发送 AllTasksCompleted / TaskChainStopped 前清空 m_running 与 m_thread_idle 并释放 m_mutex，且 m_tasks_list 为空时立即结束不再等待 task_delay"
+core_capabilities = []
+
+[[patches]]
+id = "0002"
+file = "0002-startup-taskid-and-process-full-task.patch"
+category = "mixed"
+summary = "修复 StartUpTask 子任务 taskid 归零、发射 StartUpStage 阶段回调，并在 ProcessTask 回调保留未截断的 details.full_task"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 StartUpTask 正确向子任务传播 task_id、发射 StartUpStage 额外信息回调，且 ProcessTask 回调保留未剥离前缀的 full_task"
+core_capabilities = []
+
+[[patches]]
+id = "0003"
+file = "0003-templ-resource-win-long-paths.patch"
+category = "bugfix"
+summary = "Windows 下 TemplResource 目录扫描与读图自动转换为 \\\\?\\ 扩展长路径（突破 260 字符 MAX_PATH）；非 Windows 平台为无操作直通"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 TemplResource 在 Windows 上原生支持 \\\\?\\ 长路径目录遍历与 MAA_NS::imread"
+core_capabilities = []
+
+[[patches]]
+id = "0005"
+file = "0005-event-shop-structured-result-and-error.patch"
+category = "mixed"
+summary = "修复 EventShopTaskPlugin 静默 20 次重试与空黑名单支持、输出 EventShopResult 结构化结果，并通过 ProcessTask::mark_failed() 将插件错误传播为 TaskChainError"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 EventShopTaskPlugin 支持空/省略 blacklist 且无默认 20 次重试、输出 EventShopResult（reason / purchased_count / error），并将插件失败传播至 TaskChainError"
+core_capabilities = ["structured_event_shop"]
+
+[[patches]]
+id = "0006"
+file = "0006-fight-structured-callbacks.patch"
+category = "mixed"
+summary = "FightTask 输出 FightStopped / UseStone 回调、补全单次结算 StageDrops.cur_times，并在 StageDropsImageAnalyzer 内存合成 1★ 模板与公开 analyze_stars()/is_adverse()"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 FightTask 发出 FightStopped 与 UseStone 回调、为单次/回退结算补全 StageDrops.cur_times，且 StageDropsImageAnalyzer 支持 1★ 识别并公开 analyze_stars() 与 is_adverse()"
+core_capabilities = ["structured_fight_callbacks"]
+
+[[patches]]
+id = "0007"
+file = "0007-infrast-originium-shard-recipe.patch"
+category = "mixed"
+summary = "Infrast 原生支持 originium_shard_recipe（Orirock / Device）选配方搓玉，并输出 OriginiumShardRecipeSelected / OriginiumShardRecipeFailed 回调"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 Infrast 支持 originium_shard_recipe（Orirock / Device）参数并输出 OriginiumShardRecipeSelected / OriginiumShardRecipeFailed 结构化回调"
+core_capabilities = ["originium_shard_recipe"]
+
+[[patches]]
+id = "0008"
+file = "0008-copilot-auto-restart-and-battle-result.patch"
+category = "mixed"
+summary = "Copilot 支持双信号漏怪弃战与自动重开（auto_restart / auto_restart_times，对齐上游 PR #17535）、wait_for_result 及 CopilotBattleResult / CopilotAutoRestart 回调"
+depends_on = ["0006"]
+upstream_prs = [17535]
+upstream_issues = []
+upstream_status = "open"
+drop_when = "上游合并 PR #17535（或等价 auto_restart / auto_restart_times 与 CopilotAutoRestart 协议）并原生支持 wait_for_result 及包含星级/磨难状态的 CopilotBattleResult 回调"
+core_capabilities = ["copilot_auto_restart", "copilot_battle_result"]
+
+[[patches]]
+id = "0009"
+file = "0009-sss-native-formation.patch"
+category = "upstream-feature"
+summary = "SSSCopilot 启用原生 BattleFormationTask（支持 formation / formation_opers / ignore_requirements、保全顶部快捷编队入口与 SSSTeamConfirm 衔接）"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 SSSCopilot 原生启用 BattleFormationTask，支持 formation / formation_opers / ignore_requirements 并允许从 SSSTeamConfirm 页面衔接开战"
+core_capabilities = ["sss_formation"]
+
+[[patches]]
+id = "0010"
+file = "0010-event-shop-unlimited-item.patch"
+category = "mixed"
+summary = "EventShopTaskPlugin 支持可选 unlimited_item 参数，有限池清空后自动识别无限标志并循环拉满兑换指定无限池商品，在 EventShopResult 中汇报 unlimited_purchased_count"
+depends_on = ["0005"]
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 EventShopTaskPlugin 原生支持 params.event_shop.unlimited_item 无限池清仓并在结果中回报兑换计数"
+core_capabilities = ["structured_event_shop"]
+
+[[patches]]
+id = "0011"
+file = "0011-account-switch-verify-selected-account.patch"
+category = "bugfix"
+summary = "AccountSwitchTask 裁剪点击账号行可见区域中心、点选后复核输入框与下拉列表关闭状态（最多 3 次），未确认目标账号禁止登录，登录后才发送 AccountSwitch 回调"
+depends_on = []
+upstream_prs = []
+upstream_issues = []
+upstream_status = "unsubmitted"
+drop_when = "上游 AccountSwitchTask 修复下拉列表遮挡误判、点击可见区域中心、登录前复核已选账号，且仅在未中断登录成功后发射 AccountSwitch 回调"
+core_capabilities = []

@@ -46,6 +46,35 @@ jobs:
             echo "Upstream update available: $current -> $target"
           fi
 
+      - name: Check tracked upstream PR status
+        id: prs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/validate_patches.py --check-upstream-prs --json > "$RUNNER_TEMP/upstream-prs.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          items = json.loads(Path(os.environ["RUNNER_TEMP"], "upstream-prs.json").read_text(encoding="utf-8"))
+          merged = [item for item in items if item.get("merged")]
+          lines = []
+          for item in merged:
+              lines.append(
+                  f"- ⚠️ Patch `{item['patch_id']}` (`{item['patch_file']}`): "
+                  f"upstream PR [#{item['pr']}]({item.get('html_url', '')}) is **MERGED** "
+                  f"(drop condition: {item['drop_when']})"
+              )
+          Path(os.environ["RUNNER_TEMP"], "merged-pr-note.md").write_text("\n".join(lines), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"merged_count={len(merged)}\n")
+          if merged:
+              print("Merged upstream PRs detected:")
+              print("\n".join(lines))
+          else:
+              print(f"Checked {len(items)} tracked upstream PR(s); none newly merged.")
+          PY
+
       - name: Test patch application on new upstream tag
         id: apply
         if: steps.upstream.outputs.changed == 'true'
@@ -110,13 +139,18 @@ jobs:
           git commit -m "upstream: 跟踪 MaaAssistantArknights $target"
           git push --force-with-lease origin "$branch"
 
+          merged_note=""
+          if [ -s "$RUNNER_TEMP/merged-pr-note.md" ]; then
+            merged_note="$(printf '\n\n### Tracked Upstream PRs Merged (Review for Patch Removal)\n%s\n' "$(cat "$RUNNER_TEMP/merged-pr-note.md")")"
+          fi
+
           existing="$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')"
           body=$(cat <<EOF
           Automated upstream sync check for \`MaaAssistantArknights\` \`$current\` -> \`$target\`.
 
           - All numbered patches in \`patches/\` applied cleanly with \`git am --3way\`.
           - \`maaframework-tag.txt\`: $fw_note
-          - Merging this PR into \`main\` will automatically publish the new GitHub Release after \`Build MaaCore (Windows x64)\` and \`CI Gate\` pass.
+          - Merging this PR into \`main\` will automatically publish the new GitHub Release after \`Build MaaCore\` and \`CI Gate\` pass.${merged_note}
           EOF
           )
           if [ -n "$existing" ]; then
@@ -137,13 +171,18 @@ jobs:
           failed="${{ steps.apply.outputs.failed_patch }}"
           title="upstream-sync: $target 补丁冲突 ($failed)"
           snippet="$(tail -n 120 "$RUNNER_TEMP/patch-apply.log")"
+          merged_note=""
+          if [ -s "$RUNNER_TEMP/merged-pr-note.md" ]; then
+            merged_note="$(printf '\n\n### Tracked Upstream PRs Merged (Candidate Patches to Drop)\n%s\n' "$(cat "$RUNNER_TEMP/merged-pr-note.md")")"
+          fi
           body=$(cat <<EOF
-          Upstream \`MaaAssistantArknights\` released \`$target\`, and patch \`$failed\` failed to apply cleanly.
+          Upstream \`MaaAssistantArknights\` released \`$target\`, and patch \`$failed\` failed to apply cleanly.${merged_note}
 
           ### Suggested Refresh Steps
-          1. Run \`.\scripts\build-core.ps1 -UpstreamTag $target -CleanWork -PrepareOnly\`
-          2. Resolve \`$failed\` against \`work/maa/src/MaaCore/\` and re-export with \`.\scripts\create-patch.ps1\`
-          3. Update \`upstream-tag.txt\` to \`$target\` and open a PR to \`main\`
+          1. Run \`python scripts/build_core.py --upstream-tag $target --clean-work --prepare-only\`
+          2. Resolve or drop \`$failed\` in \`work/maa/src/MaaCore/\`, re-export with \`python scripts/create_patch.py\`, and sync \`patches/patches.toml\` & \`patches/README.md\`
+          3. Run \`python scripts/validate_patches.py --check-readme\`
+          4. Update \`upstream-tag.txt\` to \`$target\` and open a PR to \`main\`
 
           ### \`git am --3way\` Output (tail)
           \`\`\`text
