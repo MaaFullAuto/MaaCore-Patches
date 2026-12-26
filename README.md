@@ -24,8 +24,8 @@
   - `create_patch.py`：从 `work/maa` 导出新的编号补丁到 `patches/`。
   - `smoke_test_core.py`：跨平台黑盒 `ctypes` 冒烟测试（核验 `dist/manifest.json` 哈希、导出符号与 `AsstGetVersion()` 中的 `+patches.<rev>`）。
 - `.github/workflows/build-core.yml`：
-  - `detect-changes`：所有 PR 与推送均强制运行 `validate_patches.py --check-readme`；纯文档改动跳过耗时编译。
-  - `resolve` → `build`（多平台 matrix，当前启用 `win-x64`）→ `release`（仅在 `push main`、`v*` tag 或手动开启 `publish_release` 时发布，Tag 格式 `v<upstream>-patches.<rev>`，库内版本 `v<upstream>+patches.<rev>`）→ `ci-gate`。
+  - `detect-changes` + `check-patches`：所有 PR 与推送均强制运行 `validate_patches.py --check-readme`；涉及补丁或脚本变更时在 Ubuntu 上实测 `git am --3way` 试打全部补丁（约 15 秒通过 `CI Gate`，避免 PR 与合入 `main` 重复编译两次；若需在 PR 阶段预编译，给 PR 加上 `ci-build` 标签即可触发）。
+  - `resolve` → `build`（多平台 matrix，当前启用 `win-x64`）→ `release`（合入 `main`、推送 `v*` tag 或手动开启 `publish_release` 时单次编译、冒烟测试并发布 GitHub Release，Tag 格式 `v<upstream>-patches.<rev>`，产物遵循统一命名 `MaaCore-<tag>-<platform>.<ext>`，如 `MaaCore-v6.23.5-patches.3-win-x64.zip`）→ `ci-gate`。
 - `.github/workflows/track-upstream.yml`：每日定时检查 `MaaAssistantArknights` 最新稳定版、自动检测 `patches.toml` 中追踪的上游 PR 是否已合入，并试跑 `git am --3way`；干净通过时自动向 `main` 提 PR 更新 `upstream-tag.txt`，冲突时创建 Issue 附上日志与可删补丁提醒。
 
 ## 本地构建与校验

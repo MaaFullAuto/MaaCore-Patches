@@ -531,9 +531,12 @@ def main() -> int:
     print(f"  Manifest : {manifest_path}")
 
     if args.package is not None:
+        release_tag = (
+            f"{upstream_tag}-patches.{effective_revision}" if effective_revision > 0 else upstream_tag
+        )
         out_path = args.package
         if out_path.is_dir() or str(args.package).endswith(("/", "\\")):
-            out_path = out_path / target.archive_name
+            out_path = out_path / target.archive_name(release_tag)
         archive = package_dist(dist_dir, out_path.resolve(), target.archive_format)
         print(f"  Archive  : {archive} (sha256={sha256_file(archive)})")
 

@@ -21,11 +21,13 @@ class TargetSpec:
     maaframework_asset_glob: str
     control_unit_globs: tuple[str, ...]
     core_library: str
-    archive_name: str
     archive_format: str  # "zip" | "tar.gz"
     with_emulator_extras: bool
     cmake_toolchain: str | None = None
     osx_arch: str | None = None
+
+    def archive_name(self, release_tag: str) -> str:
+        return f"MaaCore-{release_tag}-{self.name}.{self.archive_format}"
 
 
 TARGETS: dict[str, TargetSpec] = {
@@ -37,7 +39,6 @@ TARGETS: dict[str, TargetSpec] = {
         maaframework_asset_glob="*win-x86_64*.zip",
         control_unit_globs=("*Win32ControlUnit*", "*AdbControlUnit*"),
         core_library="MaaCore.dll",
-        archive_name="MaaCore-custom-win-x64.zip",
         archive_format="zip",
         with_emulator_extras=True,
     ),
@@ -49,7 +50,6 @@ TARGETS: dict[str, TargetSpec] = {
         maaframework_asset_glob="*linux-x86_64*.zip",
         control_unit_globs=("*AdbControlUnit*",),
         core_library="libMaaCore.so",
-        archive_name="MaaCore-custom-linux-x64.tar.gz",
         archive_format="tar.gz",
         with_emulator_extras=False,
         cmake_toolchain="src/MaaUtils/MaaDeps/cmake/maa-x64-linux-toolchain.cmake",
@@ -62,7 +62,6 @@ TARGETS: dict[str, TargetSpec] = {
         maaframework_asset_glob="*macos-aarch64*.zip",
         control_unit_globs=("*AdbControlUnit*",),
         core_library="libMaaCore.dylib",
-        archive_name="MaaCore-custom-macos-arm64.tar.gz",
         archive_format="tar.gz",
         with_emulator_extras=False,
         osx_arch="arm64",
@@ -75,7 +74,6 @@ TARGETS: dict[str, TargetSpec] = {
         maaframework_asset_glob="*macos-x86_64*.zip",
         control_unit_globs=("*AdbControlUnit*",),
         core_library="libMaaCore.dylib",
-        archive_name="MaaCore-custom-macos-x64.tar.gz",
         archive_format="tar.gz",
         with_emulator_extras=False,
         osx_arch="x86_64",

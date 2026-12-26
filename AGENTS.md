@@ -13,7 +13,7 @@
    - 若补丁新增或改变了主仓消费的参数/回调契约，同步检查主仓 `MaaFullAuto` 的 `crates/planner-runtime/src/core.rs`（`CoreCapabilities`）与 `docs/dev/`。
 3. **跨平台代码与脚本规范**：
    - C++ 补丁中涉及 OS 特定 API（如 Windows 路径/API）必须使用 `#ifdef _WIN32` 隔离并在 `#else` 保持标准 C++ 可编译。
-   - 构建、导出、校验与冒烟脚本统一使用 Python 3.11+ 标准库（`scripts/*.py`），产物命名与主仓 `crates/planner-runtime/src/platform.rs` 保持严格一致。
+   - 构建、导出、校验与冒烟脚本统一使用 Python 3.11+ 标准库（`scripts/*.py`），Release 归档遵循统一公式 `MaaCore-<tag>-<platform>.<ext>`（与主仓 `crates/planner-runtime/src/platform.rs` 严格一致）。
    - Release 资产依赖 GitHub 原生 SHA-256 `digest`，不再生成或上传 `SHA256SUMS.txt`。
 4. **上游合入即删**：
    - 跟踪到某补丁对应的上游 PR 已合并且进入目标 `upstream-tag.txt` 后，直接删除该补丁及其元数据与文档段落，不留死补丁。

@@ -9,6 +9,11 @@ on:
   pull_request:
     branches:
       - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -37,7 +42,8 @@ jobs:
     name: Validate & Detect Changes
     runs-on: ubuntu-latest
     outputs:
-      build: ${{ steps.filter.outputs.build }}
+      check_patches: ${{ steps.filter.outputs.check_patches }}
+      run_build: ${{ steps.filter.outputs.run_build }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,37 +52,73 @@ jobs:
       - name: Validate patches registry, scope, and documentation
         run: python3 scripts/validate_patches.py --check-readme
 
-      - name: Check build-relevant paths
+      - name: Check build-relevant paths and trigger mode
         id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_CI_BUILD_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-build') }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
+          build_relevant=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            build_relevant=true
           else
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              BASE="${{ github.event.pull_request.base.sha }}"
+              HEAD="${{ github.event.pull_request.head.sha }}"
+            else
+              BASE="${{ github.event.before }}"
+              HEAD="${{ github.sha }}"
+            fi
             if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-              echo "build=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              build_relevant=true
+            else
+              CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
+              echo "Changed files:"
+              echo "$CHANGED"
+              if echo "$CHANGED" | grep -qE '^(upstream-tag\.txt|maaframework-tag\.txt|patches/.*\.patch|patches/patches\.toml|scripts/.*\.py|\.github/workflows/build-core\.yml|\.gitattributes)$'; then
+                build_relevant=true
+              fi
             fi
           fi
-          CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
-          echo "Changed files:"
-          echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(upstream-tag\.txt|maaframework-tag\.txt|patches/.*\.patch|patches/patches\.toml|scripts/.*\.py|\.github/workflows/build-core\.yml|\.gitattributes)$'; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=false" >> "$GITHUB_OUTPUT"
+
+          # Avoid compiling twice (PR + push to main): PRs run fast patch-apply checks
+          # unless explicitly labeled `ci-build`; merging to main builds and publishes once.
+          run_build=false
+          if [ "$build_relevant" = "true" ]; then
+            if [ "$EVENT_NAME" != "pull_request" ] || [ "$HAS_CI_BUILD_LABEL" = "true" ]; then
+              run_build=true
+            fi
           fi
+
+          echo "check_patches=$build_relevant" >> "$GITHUB_OUTPUT"
+          echo "run_build=$run_build" >> "$GITHUB_OUTPUT"
+          echo "check_patches=$build_relevant run_build=$run_build (event=$EVENT_NAME, ci-build=$HAS_CI_BUILD_LABEL)"
+
+  check-patches:
+    name: Verify Patch Application
+    needs: detect-changes
+    if: needs.detect-changes.outputs.check_patches == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify Python scripts compile and patches apply cleanly
+        run: |
+          python3 -m py_compile scripts/*.py
+          upstream="${{ inputs.upstream_tag }}"
+          if [ -z "$upstream" ]; then
+            upstream="$(tr -d '\r\n' < upstream-tag.txt)"
+          fi
+          python3 scripts/build_core.py \
+            --target linux-x64 \
+            --upstream-tag "$upstream" \
+            --work-dir "$RUNNER_TEMP/patch-check" \
+            --prepare-only
 
   resolve:
     name: Resolve Release Metadata
     needs: detect-changes
-    if: needs.detect-changes.outputs.build == 'true'
+    if: needs.detect-changes.outputs.run_build == 'true'
     runs-on: ubuntu-latest
     outputs:
       upstream: ${{ steps.tags.outputs.upstream }}
@@ -136,21 +178,21 @@ jobs:
   build:
     name: Build MaaCore (${{ matrix.target }})
     needs: [detect-changes, resolve]
-    if: needs.detect-changes.outputs.build == 'true'
+    if: needs.detect-changes.outputs.run_build == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: win-x64
             os: windows-2025-vs2026
-            archive: MaaCore-custom-win-x64.zip
+            ext: zip
           # Future targets (uncomment once non-Windows host support is enabled):
           # - target: linux-x64
           #   os: ubuntu-24.04
-          #   archive: MaaCore-custom-linux-x64.tar.gz
+          #   ext: tar.gz
           # - target: macos-arm64
           #   os: macos-15
-          #   archive: MaaCore-custom-macos-arm64.tar.gz
+          #   ext: tar.gz
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -189,12 +231,13 @@ jobs:
           if [ "${{ steps.cache-deps.outputs.cache-hit }}" = "true" ]; then
             EXTRA_ARGS="--skip-maadeps"
           fi
+          ARCHIVE="MaaCore-${{ needs.resolve.outputs.release_tag }}-${{ matrix.target }}.${{ matrix.ext }}"
           python scripts/build_core.py \
             --target "${{ matrix.target }}" \
             --upstream-tag "${{ needs.resolve.outputs.upstream }}" \
             --maaframework-tag "${{ needs.resolve.outputs.framework }}" \
             --patch-revision "${{ needs.resolve.outputs.patch_revision }}" \
-            --package "release-assets/${{ matrix.archive }}" \
+            --package "release-assets/$ARCHIVE" \
             $EXTRA_ARGS
 
       - name: Run black-box shared library smoke test
@@ -209,15 +252,15 @@ jobs:
       - name: Upload built archive artifact
         uses: actions/upload-artifact@v7
         with:
-          name: MaaCore-custom-${{ matrix.target }}
-          path: release-assets/${{ matrix.archive }}
+          name: MaaCore-${{ matrix.target }}
+          path: release-assets/MaaCore-${{ needs.resolve.outputs.release_tag }}-${{ matrix.target }}.${{ matrix.ext }}
           retention-days: 30
 
   release:
     name: Publish GitHub Release
     needs: [detect-changes, resolve, build]
     if: >-
-      needs.detect-changes.outputs.build == 'true' &&
+      needs.detect-changes.outputs.run_build == 'true' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
        startsWith(github.ref, 'refs/tags/v') ||
        inputs.publish_release == true)
@@ -230,7 +273,7 @@ jobs:
       - name: Download all target archives
         uses: actions/download-artifact@v7
         with:
-          pattern: MaaCore-custom-*
+          pattern: MaaCore-*
           path: release-assets
           merge-multiple: true
 
@@ -288,7 +331,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [detect-changes, resolve, build, release]
+    needs: [detect-changes, check-patches, resolve, build, release]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -298,8 +341,12 @@ jobs:
             echo "detect-changes failed"
             exit 1
           fi
-          if [ "${{ needs.detect-changes.outputs.build }}" = "false" ]; then
-            echo "Docs/metadata-only change; validation passed and MaaCore build skipped."
+          if [ "${{ needs.detect-changes.outputs.check_patches }}" = "true" ] && [ "${{ needs.check-patches.result }}" != "success" ]; then
+            echo "check-patches failed: ${{ needs.check-patches.result }}"
+            exit 1
+          fi
+          if [ "${{ needs.detect-changes.outputs.run_build }}" = "false" ]; then
+            echo "Validation and patch-apply checks passed (full build runs on main merge or when PR has 'ci-build' label)."
             exit 0
           fi
           if [ "${{ needs.resolve.result }}" != "success" ] || [ "${{ needs.build.result }}" != "success" ]; then
